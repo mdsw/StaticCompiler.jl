@@ -90,7 +90,8 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
     is_retargeted(target) && error("Code libraries can't be retargeted yet")
     m = target.machine
     gputarget = CodeLibraryTarget(m.triple, m.cpu, m.features)
-    # (no validation yet: GPUCompiler rejects calls to the Julia runtime even of a target that uses it)
+    # (no validation: GPUCompiler's checks are for code without the full runtime, which rejects dynamic
+    # calls, runtime calls and the like; code for the Julia runtime may make them)
     config = GPUCompiler.CompilerConfig(gputarget, CodeLibraryParams(); kernel = false, entry_abi = :func,
                                         name = nothing, validate = false, libraries = false)
     fns = CodeLibraryFunction[]
@@ -113,15 +114,6 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
                 kind = s === nothing ? :none : startswith(LLVM.name(s), "japi1_") ? :japi1 : :specsig
                 push!(fns, CodeLibraryFunction(cmi, c.ci, export_function!(f, "$(prefix)invoke_$i"),
                                                export_function!(s, "$(prefix)spec_$i"), kind))
-            end
-            # what else a job defines (`ccall` stubs, strings) is its own: each job has them,
-            # by the same names (until GPUCompiler gives them internal linkage)
-            records = Set(rec.name for rec in meta.relocations.records)
-            for x in Iterators.flatten((LLVM.globals(jmod), LLVM.functions(jmod)))
-                LLVM.isdeclaration(x) && continue
-                n = LLVM.name(x)
-                (n in records || startswith(n, "$(prefix)invoke_") || startswith(n, "$(prefix)spec_")) && continue
-                LLVM.linkage(x) == LLVM.API.LLVMExternalLinkage && LLVM.linkage!(x, LLVM.API.LLVMInternalLinkage)
             end
             if mod === nothing
                 mod, relocs, job1 = jmod, meta.relocations, job

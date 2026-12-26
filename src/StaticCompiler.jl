@@ -12,6 +12,7 @@ export compile_shlib, compile_executable, compile_cosmopolitan
 export static_code_llvm, static_code_typed, static_code_native, static_llvm_module, compiled_names
 export @override, @consistent_override, @device_override, @print_and_throw
 export StaticTarget, CCToolchain, LLDToolchain, CosmopolitanToolchain
+export compile_code_library, CodeLibrary, CodeLibraryFunction
 
 abstract type Toolchain end # (the field of `StaticTarget`; see toolchain.jl)
 
@@ -25,6 +26,7 @@ fix_name(f::Function) = fix_name(String(nameof(f)))
 fix_name(s) = String(GPUCompiler.safe_name(s))
 
 include("mangling.jl")
+include("codelibrary.jl")
 
 # Convert entry into a consistently-typed Vector{Tuple}
 entry_list(@nospecialize(f), @nospecialize(tt)) = Tuple[(f, tt)]

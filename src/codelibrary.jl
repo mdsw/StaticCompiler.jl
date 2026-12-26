@@ -1,0 +1,156 @@
+# Code libraries: native code for a set of method instances, compiled ahead of time to run on
+# the Julia runtime of the process that later loads it, with every reference to a Julia object
+# left as a named slot for that process's loader to fill.
+
+"""
+    CodeLibraryTarget(triple, cpu, features)
+
+The GPUCompiler target of [`compile_code_library`](@ref): CPU code that calls the Julia runtime
+(allocation, exceptions, dynamic dispatch) and keeps its relocations for a loader
+(`relocation_lowering = :patch`), with Julia's own methods (no overlays).
+"""
+struct CodeLibraryTarget <: GPUCompiler.AbstractCompilerTarget
+    triple::String
+    cpu::String
+    features::String
+end
+struct CodeLibraryParams <: GPUCompiler.AbstractCompilerParams end
+module CodeLibraryRuntime end # (the code uses the Julia runtime, so there is no runtime library to link)
+
+GPUCompiler.llvm_triple(t::CodeLibraryTarget) = t.triple
+GPUCompiler.llvm_machine(t::CodeLibraryTarget) =
+    LLVM.TargetMachine(LLVM.Target(; triple = t.triple), t.triple; t.cpu, t.features, reloc = LLVM.RelocMode.PIC)
+GPUCompiler.dwarf_version(::CodeLibraryTarget) = VERSION >= v"1.14.0-DEV.3562" ? Int32(5) : Int32(4) # Match Julia's
+GPUCompiler.uses_julia_runtime(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = true
+GPUCompiler.can_throw(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = true
+GPUCompiler.runtime_module(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = CodeLibraryRuntime
+GPUCompiler.relocation_lowering(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = :patch
+GPUCompiler.method_table_view(@nospecialize(job::GPUCompiler.CompilerJob{CodeLibraryTarget})) =
+    GPUCompiler.stack_method_tables(job.world, GPUCompiler.method_tables(job)...)
+
+# Every function Julia emits for a job is a code instance of the library, not only the job's
+# entry, so keep them all, with their `jfptr` wrappers, through internalizing and optimizing.
+# (Until GPUCompiler can be asked to keep every compiled function.)
+function GPUCompiler.finish_module!(::GPUCompiler.CompilerJob{CodeLibraryTarget}, mod::LLVM.Module, entry::LLVM.Function)
+    keep = [f for f in LLVM.functions(mod) if !isempty(LLVM.blocks(f)) &&
+            any(p -> startswith(LLVM.name(f), p), ("julia_", "jfptr_", "japi1_"))]
+    union!(mod.used, keep)
+    return entry
+end
+
+"""
+    CodeLibraryFunction
+
+A function of a [`CodeLibrary`](@ref): the `mi` it is code for and the `ci` that inference made
+for it (`rettype`, `exctype`, effects, `edges`), and the exported names of its two entry points:
+`invoke`, Julia's `jl_fptr_t` form (boxed arguments), and `specfunc`, the specialized form, whose
+`kind` is `:specsig` (unboxed arguments) or `:japi1` (boxed arguments).
+"""
+struct CodeLibraryFunction
+    mi::Core.MethodInstance
+    ci::Core.CodeInstance
+    invoke::Union{String,Nothing}
+    specfunc::Union{String,Nothing}
+    kind::Symbol # :specsig, :japi1 or :none
+end
+
+"""
+    CodeLibrary
+
+What [`compile_code_library`](@ref) made: the `object` (the bytes of an object file), its
+`functions` ([`CodeLibraryFunction`](@ref)s), and its `slots`: GPUCompiler's relocation records,
+each the name of a word-sized global of the object and the target whose address belongs there
+(`GPUCompiler.JuliaValueRef`, a Julia object, or `GPUCompiler.CGlobalRef`, the word at a C global
+of the runtime), for the loading process to resolve.
+"""
+struct CodeLibrary
+    triple::String
+    object::Vector{UInt8}
+    functions::Vector{CodeLibraryFunction}
+    slots::Vector{GPUCompiler.Relocation}
+end
+
+"""
+    compile_code_library(mis; target = StaticTarget(), prefix = "jl", finish_module = identity) -> CodeLibrary
+
+Compile the method instances `mis`, and every function they call that Julia compiles with them,
+into one object for `target`'s machine: native code that runs on the Julia runtime of the process
+that loads it. Each function's entry points are exported as `\$(prefix)invoke_\$i` and
+`\$(prefix)spec_\$i`, in the order of the [`CodeLibrary`](@ref)'s `functions`. Every Julia object
+the code refers to is a slot, a global for the loader to fill.
+
+`finish_module(mod)` can change the LLVM module before it is emitted (an entry point for a
+shared library, say).
+
+The code is tied to the Julia version that compiles it: its runtime calls, object layouts and
+code instances are those of this version.
+"""
+function compile_code_library(mis::AbstractVector{Core.MethodInstance};
+        target::StaticTarget = StaticTarget(), prefix::AbstractString = "jl", finish_module = identity)
+    is_retargeted(target) && error("Code libraries can't be retargeted yet")
+    m = target.machine
+    gputarget = CodeLibraryTarget(m.triple, m.cpu, m.features)
+    # (no validation yet: GPUCompiler rejects calls to the Julia runtime even of a target that uses it)
+    config = GPUCompiler.CompilerConfig(gputarget, CodeLibraryParams(); kernel = false, entry_abi = :func,
+                                        name = nothing, validate = false, libraries = false)
+    fns = CodeLibraryFunction[]
+    seen = Set{Core.MethodInstance}()
+    GPUCompiler.JuliaContext() do _
+        mod, relocs, job1 = nothing, nothing, nothing
+        for mi in mis
+            job = GPUCompiler.CompilerJob(mi, config)
+            jmod, meta = GPUCompiler.compile(:llvm, job)
+            # the first job to emit a method instance exports its functions
+            for (cmi, c) in meta.compiled
+                cmi in seen && continue
+                f = c.func === nothing ? nothing : get(LLVM.functions(jmod), c.func, nothing)
+                s = c.specfunc === nothing ? nothing : get(LLVM.functions(jmod), c.specfunc, nothing)
+                f = f === nothing || isempty(LLVM.blocks(f)) ? nothing : f
+                s = s === nothing || isempty(LLVM.blocks(s)) ? nothing : s
+                f === nothing && s === nothing && continue
+                push!(seen, cmi)
+                i = length(fns) + 1
+                kind = s === nothing ? :none : startswith(LLVM.name(s), "japi1_") ? :japi1 : :specsig
+                push!(fns, CodeLibraryFunction(cmi, c.ci, export_function!(f, "$(prefix)invoke_$i"),
+                                               export_function!(s, "$(prefix)spec_$i"), kind))
+            end
+            # what else a job defines (`ccall` stubs, strings) is its own: each job has them,
+            # by the same names (until GPUCompiler gives them internal linkage)
+            records = Set(rec.name for rec in meta.relocations.records)
+            for x in Iterators.flatten((LLVM.globals(jmod), LLVM.functions(jmod)))
+                LLVM.isdeclaration(x) && continue
+                n = LLVM.name(x)
+                (n in records || startswith(n, "$(prefix)invoke_") || startswith(n, "$(prefix)spec_")) && continue
+                LLVM.linkage(x) == LLVM.API.LLVMExternalLinkage && LLVM.linkage!(x, LLVM.API.LLVMInternalLinkage)
+            end
+            if mod === nothing
+                mod, relocs, job1 = jmod, meta.relocations, job
+            else
+                GPUCompiler.link_relocatable!(mod, relocs, jmod, meta.relocations)
+            end
+        end
+        mod === nothing && error("No method instances to compile")
+        # lower the relocations to patchable slots: named, null-initialized globals
+        GPUCompiler.prepare_execution!(job1, mod, relocs)
+        windows = occursin("windows", m.triple)
+        for rec in relocs.records
+            rec.kind === GPUCompiler.SlotSite || error("Unexpected relocation $(rec.kind) at $(rec.name)")
+            windows && LLVM.dllstorage!(LLVM.globals(mod)[rec.name], LLVM.API.LLVMDLLExportStorageClass)
+        end
+        finish_module(mod)
+        LLVM.verify(mod)
+        obj = GPUCompiler.with_llvm_machine(gputarget) do tm
+            Vector{UInt8}(LLVM.emit(tm, mod, LLVM.API.LLVMObjectFile))
+        end
+        return CodeLibrary(m.triple, obj, fns, copy(relocs.records))
+    end
+end
+
+function export_function!(f, name)
+    f === nothing && return nothing
+    LLVM.name!(f, name)
+    LLVM.linkage!(f, LLVM.API.LLVMExternalLinkage)
+    LLVM.visibility!(f, LLVM.API.LLVMDefaultVisibility)
+    occursin("windows", LLVM.triple(LLVM.parent(f))) && LLVM.dllstorage!(f, LLVM.API.LLVMDLLExportStorageClass)
+    return name
+end

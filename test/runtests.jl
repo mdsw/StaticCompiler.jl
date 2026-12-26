@@ -14,6 +14,10 @@ if GROUP == "Core" || GROUP == "All"
    include("testoverrides.jl")
 end
 
+if GROUP == "CodeLibrary" || GROUP == "Core" || GROUP == "All"
+    include("testcodelibrary.jl")
+end
+
 if GROUP == "Integration" || GROUP == "All"
     include("testintegration.jl")
 end

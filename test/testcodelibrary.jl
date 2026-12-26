@@ -67,3 +67,32 @@ cl_compare(a::String, b::String) = a == b # `memcmp`, which Windows' Julia looks
         @test_throws "only windows has" compile_code_library([mi(cl_tick, ())]; target = StaticTarget(triple))
     end
 end
+
+# A code library for the other architecture (AArch64 from an x86-64 build machine, x86-64 from an
+# AArch64 one): made by Julia's LLVM if it has the code generator, else retargeted and compiled by
+# an `llc` of Julia's LLVM version (`CODELIBRARY_TEST_LLC`), else refused
+@testset "Code libraries for another architecture" begin
+    mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
+    llc = get(ENV, "CODELIBRARY_TEST_LLC", nothing)
+    mis = [mi(cl_guarded, (Int,)), mi(cl_compare, (String, String))]
+    # (the triple, the object's format, and the machine it says it is for)
+    other = Sys.ARCH === :aarch64 ?
+        [("x86_64-unknown-linux-gnu", :elf, 62), ("x86_64-w64-windows-gnu", :coff, 0x8664)] :
+        [("aarch64-unknown-linux-gnu", :elf, 183), ("arm64-apple-macosx11.0.0", :macho, 0x0100000c)]
+    for (triple, format, machine) in other
+        target = StaticTarget(triple; llc)
+        if !StaticCompiler.can_emit_object(target)
+            @test_throws ArgumentError compile_code_library(mis; target)
+            @info "No llc for $triple: set CODELIBRARY_TEST_LLC to test it"
+            continue
+        end
+        lib = compile_code_library(mis; target, prefix = "clarch_")
+        o = lib.object
+        @test machine == (format === :elf ? Int(reinterpret(UInt16, o[19:20])[1]) :
+                          format === :macho ? Int(reinterpret(UInt32, o[5:8])[1]) :
+                          Int(reinterpret(UInt16, o[1:2])[1]))
+        syms = String(copy(o))
+        @test all(f -> f.invoke === nothing || occursin(f.invoke, syms), lib.functions)
+        @test all(r -> occursin(r.name, syms), lib.slots)
+    end
+end

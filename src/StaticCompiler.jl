@@ -27,6 +27,7 @@ fix_name(s) = String(GPUCompiler.safe_name(s))
 
 include("mangling.jl")
 include("codelibrary.jl")
+include("codelibrary_systems.jl")
 
 # Convert entry into a consistently-typed Vector{Tuple}
 entry_list(@nospecialize(f), @nospecialize(tt)) = Tuple[(f, tt)]

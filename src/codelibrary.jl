@@ -87,9 +87,12 @@ code instances are those of this version.
 """
 function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         target::StaticTarget = StaticTarget(), prefix::AbstractString = "jl", finish_module = identity)
-    is_retargeted(target) && error("Code libraries can't be retargeted yet")
     m = target.machine
-    gputarget = CodeLibraryTarget(m.triple, m.cpu, m.features)
+    # Julia's code generation makes the IR for the machine of `codegen_library_machine`; a
+    # retargeted library's IR is then given the target's triple, and its object made by an `llc`
+    # if Julia's LLVM has no code generator for the target
+    cg = codegen_library_machine(target)
+    gputarget = CodeLibraryTarget(cg.triple, cg.cpu, cg.features)
     # (no validation: GPUCompiler's checks are for code without the full runtime, which rejects dynamic
     # calls, runtime calls and the like; code for the Julia runtime may make them)
     config = GPUCompiler.CompilerConfig(gputarget, CodeLibraryParams(); kernel = false, entry_abi = :func,
@@ -124,18 +127,38 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         mod === nothing && error("No method instances to compile")
         # lower the relocations to patchable slots: named, null-initialized globals
         GPUCompiler.prepare_execution!(job1, mod, relocs)
-        windows = occursin("windows", m.triple)
+        windows = system_of(m.triple) === :windows
         for rec in relocs.records
             rec.kind === GPUCompiler.SlotSite || error("Unexpected relocation $(rec.kind) at $(rec.name)")
             windows && LLVM.dllstorage!(LLVM.globals(mod)[rec.name], LLVM.API.LLVMDLLExportStorageClass)
         end
+        # what Julia's code generation chose for this system, made the target's
+        problems = adapt_to_system!(mod, system_of(Sys.MACHINE), system_of(m.triple))
+        isempty(problems) || error("Can't make a code library for $(m.triple):\n  " * join(problems, "\n  "))
         finish_module(mod)
         LLVM.verify(mod)
-        obj = GPUCompiler.with_llvm_machine(gputarget) do tm
-            Vector{UInt8}(LLVM.emit(tm, mod, LLVM.API.LLVMObjectFile))
+        obj = if is_retargeted(target)
+            retarget!(mod, target)
+            Vector{UInt8}(emit_object(mod, target))
+        else
+            GPUCompiler.with_llvm_machine(gputarget) do tm
+                Vector{UInt8}(LLVM.emit(tm, mod, LLVM.API.LLVMObjectFile))
+            end
         end
         return CodeLibrary(m.triple, obj, fns, copy(relocs.records))
     end
+end
+
+# The machine that a code library's IR is made for: the target's, or for a retargeted target, the
+# host's architecture on the target's system (Julia and GPUCompiler make choices by the system,
+# such as exception personalities, which the target's must be)
+function codegen_library_machine(target::StaticTarget)
+    m = target.machine
+    is_retargeted(target) || return m
+    cg = codegen_machine(target)
+    system_of(cg.triple) === system_of(m.triple) && return cg
+    parts = split(m.triple, '-')
+    return Machine(join([first(split(cg.triple, '-')); parts[2:end]], '-'), "", "")
 end
 
 function export_function!(f, name)

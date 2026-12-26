@@ -38,3 +38,32 @@ cl_throw(n::Int) = n < 0 ? throw(ArgumentError("negative: $n")) : n # throws, in
     @test all(f -> f.invoke === nothing || occursin(f.invoke, syms), lib.functions)
     @test all(r -> occursin(r.name, syms), lib.slots)
 end
+
+# A code library for another system than the build machine's: Julia made the IR by the build
+# machine's rules, and `compile_code_library` makes it the target's
+cl_guarded(n::Int) = try cl_throw(n) catch; 0 end # an exception handler saves its context
+cl_compare(a::String, b::String) = a == b # `memcmp`, which Windows' Julia looks up in msvcrt
+
+@testset "Code libraries for another system" begin
+    mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
+    arch = Sys.ARCH === :aarch64 ? "aarch64" : "x86_64"
+    host = StaticCompiler.system_of(Sys.MACHINE)
+    triple = host === :windows ? "$arch-unknown-linux-gnu" : "$arch-w64-windows-gnu"
+    target = StaticCompiler.system_of(triple)
+    ir = Ref("")
+    lib = compile_code_library([mi(cl_guarded, (Int,)), mi(cl_compare, (String, String))];
+                               target = StaticTarget(triple), finish_module = mod -> (ir[] = string(mod)))
+    @test !isempty(lib.object)
+    setjmp, _ = StaticCompiler.SETJMP[target]
+    @test occursin("@$setjmp(", ir[])
+    other = [n for (s, (n, _)) in StaticCompiler.SETJMP if s !== target]
+    @test !any(n -> occursin("@$n(", ir[]), other)
+    @test !occursin("msvcrt", ir[])
+    target === :windows || @test !occursin("dllimport", ir[])
+
+    # a call into a library that only the build machine's system has is refused
+    if host === :windows
+        cl_tick() = ccall((:GetTickCount, "kernel32"), UInt32, ())
+        @test_throws "only windows has" compile_code_library([mi(cl_tick, ())]; target = StaticTarget(triple))
+    end
+end

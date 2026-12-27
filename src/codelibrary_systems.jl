@@ -107,3 +107,40 @@ function adapt_ccall_libraries!(mod::LLVM.Module, host::Symbol, target::Symbol, 
         end
     end
 end
+
+# The C ABI of `ccall`s. Julia lowers a `ccall` that passes or returns a struct by value for the
+# C ABI of the architecture it runs on (x86-64's classifies a struct into integer and SSE
+# registers; AArch64's passes homogeneous floating-point aggregates in its vector registers, and
+# others by reference). When the library is for another architecture than the build machine's,
+# its IR is made with the build machine's, so such a call would follow the wrong ABI: refused.
+# Pointers, references and primitive types are passed alike on both.
+arch_of(triple) = (a = first(split(triple, '-')); a == "arm64" ? "aarch64" : a == "amd64" ? "x86_64" : a)
+
+by_value(@nospecialize T) = T isa DataType && isbitstype(T) && !isprimitivetype(T) && sizeof(T) > 0
+
+"""
+    c_abi_problems(functions, host_arch, target_arch) -> problems
+
+The `ccall`s in the library's functions (their inferred code, inlined callees included) that pass
+or return a struct by value, when the architectures differ: their C ABI was lowered for `host_arch`.
+"""
+function c_abi_problems(fns, host_arch::AbstractString, target_arch::AbstractString)
+    problems = String[]
+    host_arch == target_arch && return problems
+    for f in fns
+        src = f.ci.inferred
+        code = src isa String ? Base._uncompressed_ir(f.ci, src) : src
+        code isa Core.CodeInfo || continue
+        for st in code.code
+            (st isa Expr && st.head === :foreigncall) || continue
+            name, rt, ats = st.args[1], st.args[2], st.args[3]
+            name isa QuoteNode && (name = name.value)
+            name === :llvmcall && continue # (its intrinsics are checked by `retarget!`)
+            bad = [T for T in (rt, ats...) if by_value(T)]
+            isempty(bad) && continue
+            push!(problems, "`$name` (in $(f.mi.specTypes)) passes or returns $(join(unique(bad), ", ")) by value: " *
+                            "its C ABI was lowered for $host_arch, not $target_arch")
+        end
+    end
+    return unique!(problems)
+end

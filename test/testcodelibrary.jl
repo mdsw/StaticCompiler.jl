@@ -7,10 +7,11 @@ end
 cl_norm2(p::CLPoint) = p.x^2 + p.y^2
 cl_alloc(n::Int) = sum(cl_norm2(CLPoint(i, -i)) for i in collect(1:n)) # allocates
 cl_throw(n::Int) = n < 0 ? throw(ArgumentError("negative: $n")) : n # throws, interpolates
+cl_safe(s::String) = @ccall gc_safe = true strlen(s::Cstring)::Csize_t # sets gc_state around the call
 
 @testset "Code libraries" begin
     mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
-    mis = [mi(cl_alloc, (Int,)), mi(cl_throw, (Int,))]
+    mis = [mi(cl_alloc, (Int,)), mi(cl_throw, (Int,)), mi(cl_safe, (String,))]
     ir = Ref("")
     lib = compile_code_library(mis; prefix = "cltest_", finish_module = mod -> (ir[] = string(mod)))
     @test lib isa CodeLibrary
@@ -47,6 +48,13 @@ cl_throw(n::Int) = n < 0 ? throw(ArgumentError("negative: $n")) : n # throws, in
         @test o[] == osize
     end
     @test_throws "no allocation pool for 17-byte" code_library_slot_word(CGlobalRef(:jl_gc_pool_offset_17))
+    # so is the offset of gc_state, which a GC-safe ccall sets: measured, not a constant
+    @test any(r -> r.target == CGlobalRef(:jl_gc_state_offset), lib.slots)
+    @test occursin("@jl_gc_state_offset", ir[])
+    off = StaticCompiler.gc_state_offset()
+    @test off % 64 == 0 && 64 <= off <= 512
+    @test code_library_slot_word(CGlobalRef(:jl_gc_state_offset)) == off
+    @test !occursin(Regex("getelementptr inbounds( nuw)? i8, ptr %ptls_load[0-9]*, i64 $off\\b"), ir[])
     @test code_library_slot_word(CGlobalRef(:jl_nothing)) == UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), nothing))
 
     # the object defines the exported names (a loader finds them by name)
@@ -62,6 +70,9 @@ end
 cl_guarded(n::Int) = try cl_throw(n) catch; 0 end # an exception handler saves its context
 # `memcmp`, which Windows' Julia looks up in msvcrt (`==` on two `String`s calls `jl_egal__unboxed`)
 cl_compare(a::String, b::String) = Base._memcmp(a, b, min(sizeof(a), sizeof(b)))
+# a struct passed to C by value: its C ABI differs between architectures (the function needn't exist)
+cl_byval(p::CLPoint) = ccall(:cl_no_such_function, Float64, (CLPoint,), p)
+cl_byref(p::Base.RefValue{CLPoint}) = ccall(:cl_no_such_function, Float64, (Ref{CLPoint},), p)
 
 @testset "Code libraries for another system" begin
     mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
@@ -101,6 +112,17 @@ end
     other = Sys.ARCH === :aarch64 ?
         [("x86_64-unknown-linux-gnu", :elf, 62), ("x86_64-w64-windows-gnu", :coff, 0x8664)] :
         [("aarch64-unknown-linux-gnu", :elf, 183), ("arm64-apple-macosx11.0.0", :macho, 0x0100000c)]
+    # a struct passed by value to C is refused for the other architecture, whether or not there is
+    # an `llc` (Julia lowered its C ABI for the build machine's); by reference, and for the build
+    # machine's architecture, it is not
+    for (triple, _, _) in other
+        @test_throws "by value" compile_code_library([mi(cl_byval, (CLPoint,))]; target = StaticTarget(triple; llc))
+    end
+    native = Sys.ARCH === :aarch64 ? "aarch64-unknown-linux-gnu" : "x86_64-unknown-linux-gnu"
+    @test !isempty(compile_code_library([mi(cl_byval, (CLPoint,))]; target = StaticTarget(native)).object)
+    @test StaticCompiler.c_abi_problems(compile_code_library([mi(cl_byref, (Base.RefValue{CLPoint},))];
+                                                             target = StaticTarget(native)).functions,
+                                        "x86_64", "aarch64") == String[]
     for (triple, format, machine) in other
         target = StaticTarget(triple; llc)
         if !StaticCompiler.can_emit_object(target)

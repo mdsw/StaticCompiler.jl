@@ -126,6 +126,9 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
             end
         end
         mod === nothing && error("No method instances to compile")
+        # `ccall`s whose C ABI Julia lowered for the build machine's architecture
+        abi = c_abi_problems(fns, arch_of(cg.triple), arch_of(m.triple))
+        isempty(abi) || error("Can't make a code library for $(m.triple):\n  " * join(abi, "\n  "))
         # lower the relocations to patchable slots: named, null-initialized globals
         GPUCompiler.prepare_execution!(job1, mod, relocs)
         windows = system_of(m.triple) === :windows
@@ -135,6 +138,8 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         end
         # allocation pool offsets: read from slots, so that the code allocates right on any machine
         pools = pool_offset_slots!(mod, windows)
+        # and the offset of `gc_state`, which GC-safe `ccall`s set
+        append!(pools, gc_state_slot!(mod, windows))
         # what Julia's code generation chose for this system, made the target's
         problems = adapt_to_system!(mod, system_of(Sys.MACHINE), system_of(m.triple))
         isempty(problems) || error("Can't make a code library for $(m.triple):\n  " * join(problems, "\n  "))

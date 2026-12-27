@@ -61,7 +61,8 @@ What [`compile_code_library`](@ref) made: the `object` (the bytes of an object f
 `functions` ([`CodeLibraryFunction`](@ref)s), and its `slots`: GPUCompiler's relocation records,
 each the name of a word-sized global of the object and the target whose address belongs there
 (`GPUCompiler.JuliaValueRef`, a Julia object, or `GPUCompiler.CGlobalRef`, the word at a C global
-of the runtime), for the loading process to resolve.
+of the runtime), for the loading process to resolve. The slots of allocation pool offsets name
+no real C global; resolve every slot with [`code_library_slot_word`](@ref).
 """
 struct CodeLibrary
     triple::String
@@ -132,6 +133,8 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
             rec.kind === GPUCompiler.SlotSite || error("Unexpected relocation $(rec.kind) at $(rec.name)")
             windows && LLVM.dllstorage!(LLVM.globals(mod)[rec.name], LLVM.API.LLVMDLLExportStorageClass)
         end
+        # allocation pool offsets: read from slots, so that the code allocates right on any machine
+        pools = pool_offset_slots!(mod, windows)
         # what Julia's code generation chose for this system, made the target's
         problems = adapt_to_system!(mod, system_of(Sys.MACHINE), system_of(m.triple))
         isempty(problems) || error("Can't make a code library for $(m.triple):\n  " * join(problems, "\n  "))
@@ -145,7 +148,7 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
                 Vector{UInt8}(LLVM.emit(tm, mod, LLVM.API.LLVMObjectFile))
             end
         end
-        return CodeLibrary(m.triple, obj, fns, copy(relocs.records))
+        return CodeLibrary(m.triple, obj, fns, sort!([relocs.records; pools]; by = r -> (r.name, r.offset)))
     end
 end
 

@@ -11,7 +11,8 @@ cl_throw(n::Int) = n < 0 ? throw(ArgumentError("negative: $n")) : n # throws, in
 @testset "Code libraries" begin
     mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
     mis = [mi(cl_alloc, (Int,)), mi(cl_throw, (Int,))]
-    lib = compile_code_library(mis; prefix = "cltest_")
+    ir = Ref("")
+    lib = compile_code_library(mis; prefix = "cltest_", finish_module = mod -> (ir[] = string(mod)))
     @test lib isa CodeLibrary
     @test !isempty(lib.object)
 
@@ -30,6 +31,23 @@ cl_throw(n::Int) = n < 0 ? throw(ArgumentError("negative: $n")) : n # throws, in
     @test ArgumentError in values
     @test any(r -> r.target isa StaticCompiler.GPUCompiler.CGlobalRef, lib.slots)
     @test allunique(r.name for r in lib.slots)
+
+    # allocation pool offsets are slots, filled from the loading process's Julia, never constants
+    # from the build machine's thread state
+    CGlobalRef = StaticCompiler.GPUCompiler.CGlobalRef
+    pools = [r for r in lib.slots if r.target isa CGlobalRef && startswith(String(r.target.symbol), "jl_gc_pool_offset_")]
+    @test !isempty(pools)
+    @test occursin("@ijl_gc_small_alloc(", ir[])
+    @test !occursin(r"@j?l?_?gc_small_alloc\(ptr [^,]+, i32 [0-9]", ir[])
+    for r in pools
+        osize = parse(Int, last(split(String(r.target.symbol), '_')))
+        o = Ref{Cint}(0)
+        @test code_library_slot_word(r.target) ==
+              ccall(:jl_gc_classify_pools, Cint, (Csize_t, Ptr{Cint}), osize - sizeof(Ptr{Cvoid}), o)
+        @test o[] == osize
+    end
+    @test_throws "no allocation pool for 17-byte" code_library_slot_word(CGlobalRef(:jl_gc_pool_offset_17))
+    @test code_library_slot_word(CGlobalRef(:jl_nothing)) == UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), nothing))
 
     # the object defines the exported names (a loader finds them by name)
     path = joinpath(mktempdir(), "codelib.o")

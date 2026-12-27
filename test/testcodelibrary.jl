@@ -60,7 +60,8 @@ end
 # A code library for another system than the build machine's: Julia made the IR by the build
 # machine's rules, and `compile_code_library` makes it the target's
 cl_guarded(n::Int) = try cl_throw(n) catch; 0 end # an exception handler saves its context
-cl_compare(a::String, b::String) = a == b # `memcmp`, which Windows' Julia looks up in msvcrt
+# `memcmp`, which Windows' Julia looks up in msvcrt (`==` on two `String`s calls `jl_egal__unboxed`)
+cl_compare(a::String, b::String) = Base._memcmp(a, b, min(sizeof(a), sizeof(b)))
 
 @testset "Code libraries for another system" begin
     mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
@@ -76,7 +77,10 @@ cl_compare(a::String, b::String) = a == b # `memcmp`, which Windows' Julia looks
     @test occursin("@$setjmp(", ir[])
     other = [n for (s, (n, _)) in StaticCompiler.SETJMP if s !== target]
     @test !any(n -> occursin("@$n(", ir[]), other)
-    @test !occursin("msvcrt", ir[])
+    @test !occursin(r"c\"msvcrt|ccalllib_msvcrt", ir[])
+    # looked up in every library loaded, as the target's Julia does (`memcmp` isn't in macOS's executable)
+    host === :windows && @test occursin(r"load_and_lookup\(ptr null, ", ir[])
+    @test !occursin(r"load_and_lookup\(ptr nonnull null", ir[])
     target === :windows || @test !occursin("dllimport", ir[])
 
     # a call into a library that only the build machine's system has is refused

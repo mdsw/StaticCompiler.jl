@@ -13,13 +13,14 @@ end
 const SETJMP = Dict(:windows => ("ijl_setjmp", false), :linux => ("__sigsetjmp", true), :macos => ("sigsetjmp", true))
 
 # The C libraries a system's Julia names in lazy `ccall`s of the C library's own functions
-# (`memcmp`, ...): on Windows, Julia looks them up in `msvcrt`; elsewhere in the process.
+# (`memcmp`, ...): on Windows, Julia looks them up in `msvcrt`; elsewhere with no library name,
+# which `jl_load_and_lookup` takes as every library loaded (`jl_RTLD_DEFAULT_handle`). The process
+# itself (`JL_EXE_LIBNAME`) won't do: on macOS that handle searches the main executable only.
 const HOST_C_LIBRARIES = Dict(:windows => ["msvcrt"], :linux => String[], :macos => String[])
 # Libraries that only one system has: a lazy `ccall` into one is code for that system only
 const SYSTEM_LIBRARIES = Dict(:windows => ["kernel32", "ntdll", "user32", "advapi32", "ws2_32", "shell32", "ole32", "ucrtbase"],
                               :linux => ["libc.so.6", "libpthread.so.0", "libdl.so.2", "libm.so.6"],
                               :macos => ["libSystem.B.dylib", "libSystem.dylib"])
-const JL_EXE_LIBNAME = 1 # `jl_load_and_lookup`'s name of the process itself
 
 """
     adapt_to_system!(mod, host, target) -> problems
@@ -91,8 +92,15 @@ function adapt_ccall_libraries!(mod::LLVM.Module, host::Symbol, target::Symbol, 
             lib === nothing && continue
             sym = something(constant_cstring(LLVM.arguments(call)[2]), "?")
             if lib in get(HOST_C_LIBRARIES, host, String[])
-                exe = LLVM.const_inttoptr(LLVM.ConstantInt(LLVM.Int64Type(), JL_EXE_LIBNAME), LLVM.PointerType())
-                LLVM.API.LLVMSetOperand(call, 0, exe)
+                libarg = LLVM.arguments(call)[1]
+                LLVM.API.LLVMSetOperand(call, 0, LLVM.null(LLVM.PointerType()))
+                # the argument was declared non-null; the name's string and the handle's name would
+                # still say the build machine's library (the `julia.libname` attribute of Julia's
+                # `jlplt_*_got` global stays: only Julia's own image linker reads it)
+                LLVM.API.LLVMRemoveCallSiteEnumAttribute(call, 1, LLVM.API.LLVMGetEnumAttributeKindForName("nonnull", 7))
+                libarg isa LLVM.GlobalVariable && isempty(LLVM.uses(libarg)) && LLVM.erase!(libarg)
+                hnd = LLVM.arguments(call)[3]
+                hnd isa LLVM.GlobalVariable && LLVM.name!(hnd, replace(LLVM.name(hnd), lib => "default"))
             elseif any(l -> lowercase(lib) == l || lowercase(lib) == l * ".dll", get(SYSTEM_LIBRARIES, host, String[]))
                 push!(problems, "`$sym` is called in $lib, which only $(host) has")
             end

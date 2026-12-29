@@ -26,6 +26,14 @@ Write a code library's index (a named tuple, see `index.jl`) to `path`.
 """
 write_index(path::AbstractString, index) = open(io -> serialize(io, index), path, "w")
 
+# the index's type, for this format: the loader's code is then inferred, and precompiled, in full
+const FnEntry = @NamedTuple{label::String, kind::Symbol, invoke::String, spec::String, deps::Vector{Int},
+                            calls::Vector{Int}, slots::Vector{Int}, packages::Vector{Tuple{String,String}},
+                            blob::Vector{UInt8}}
+const Index = @NamedTuple{format::Int, julia::String, triple::String,
+                          slots::Vector{Tuple{String,Vector{UInt8},Vector{Tuple{String,String}}}},
+                          deps::Vector{Tuple{Symbol,String,String,Vector{UInt8}}}, fns::Vector{FnEntry}}
+
 """
     read_index(path)
 
@@ -36,5 +44,5 @@ function read_index(path::AbstractString)
     get(idx, :format, 0) == INDEX_FORMAT ||
         error("$path: index format $(get(idx, :format, "?")), this loader reads $INDEX_FORMAT")
     idx.julia == string(VERSION) || error("$path: code compiled by Julia $(idx.julia), this is $VERSION")
-    return idx
+    return convert(Index, idx)
 end

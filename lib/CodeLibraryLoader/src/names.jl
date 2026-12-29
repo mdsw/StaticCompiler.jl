@@ -21,6 +21,10 @@ function enc(@nospecialize o)
     o isa Method && return (:Meth, o.sig)
     o isa Core.Binding && return (:B, fullname(o.globalref.mod), o.globalref.name)
     o isa Core.MethodTable && return (:MT, fullname(o.module), o.name)
+    # `Vararg` and `Vararg{T,N}`: not types, and Serialization can't make one again
+    # a type's name: Serialization would make a new type with it
+    o isa Core.TypeName && return (:TN, o.wrapper)
+    o isa Core.TypeofVararg && return (:VA, isdefined(o, :T) ? o.T : nothing, isdefined(o, :N) ? o.N : nothing)
     T = typeof(o)
     isdefined(T, :instance) && T.instance === o && return (:I, T)
     b = find_binding(o)
@@ -56,7 +60,7 @@ function find_binding(@nospecialize(o), m::Module, seen::Set{Module})
 end
 
 # the loaded module at a path, or an error
-function resolve_module(fn)
+function resolve_module(@nospecialize fn)
     root = nothing
     for m in Base.loaded_modules_array()
         nameof(m) === fn[1] && (root = m; break)
@@ -71,6 +75,9 @@ end
 
 function find_method(@nospecialize sig)
     world = Base.get_world_counter()
+    # (a method's own signature is, mostly, dispatched to that method: one lookup, not a list)
+    r = ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), sig, nothing, world)
+    r isa Method && r.sig == sig && return r
     ms = Base._methods_by_ftype(sig, -1, world)
     ms isa Vector || error("no methods for $sig")
     for m in ms
@@ -84,7 +91,7 @@ end
 
 The object in this process that the name `name` (from [`enc`](@ref)) names, or an error.
 """
-function dec(e)
+function dec(@nospecialize e)
     k = e[1]
     k === :M && return resolve_module(e[2])
     k === :V && return e[2]
@@ -97,6 +104,8 @@ function dec(e)
     k === :B && return ccall(:jl_get_module_binding, Ref{Core.Binding}, (Any, Any, Cint),
                              resolve_module(e[2]), e[3], 1)
     k === :MT && return getglobal(resolve_module(e[2]), e[3])
+    k === :TN && return Base.unwrap_unionall(e[2]).name
+    k === :VA && return e[2] === nothing ? Vararg : e[3] === nothing ? Vararg{e[2]} : Vararg{e[2], e[3]}
     error("unknown name kind $k")
 end
 
@@ -156,7 +165,7 @@ function packages_of(@nospecialize(x), out = Set{Tuple{String,String}}(), seen =
 end
 
 # the packages of a name made by `enc`: module paths name a package by their first component
-function packages_of_name(e, out = Set{Tuple{String,String}}())
+function packages_of_name(@nospecialize(e), out = Set{Tuple{String,String}}())
     k = e[1]
     if k === :M || k === :G || k === :B || k === :MT
         m = try resolve_module(e[2]) catch; nothing end

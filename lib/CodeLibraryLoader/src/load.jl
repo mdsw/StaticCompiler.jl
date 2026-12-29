@@ -35,7 +35,7 @@ the method instances bound to its code.
 mutable struct LoadedLibrary
     library::String
     index_path::String
-    index::Any
+    index::Index
     handle::Ptr{Cvoid}
     stamp::String
     slots::Vector{SlotState}

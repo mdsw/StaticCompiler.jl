@@ -156,15 +156,19 @@ function current_task_offset()
 end
 
 # the thread state's offsets that are slots: the slot's name, the field's offset here, how far its
-# block reaches
-ptls_blocks() = ((GC_STATE_OFFSET, gc_state_offset(), GC_STATE_BLOCK),
-                 (CURRENT_TASK_OFFSET, current_task_offset(), CURRENT_TASK_BLOCK))
+# block reaches, and how far before the field it starts: `defer_signal`, the `sig_atomic_t` just
+# before `current_task` (after a pointer-aligned list, so 8 bytes before it on every 64-bit system),
+# which `jl_sigatomic_begin` and `_end` (writing to a stream) change
+ptls_blocks() = ((GC_STATE_OFFSET, gc_state_offset(), GC_STATE_BLOCK, 0),
+                 (CURRENT_TASK_OFFSET, current_task_offset(), CURRENT_TASK_BLOCK, 8))
 
 # The task's GC stack, as Julia's code generation gets it: a call of the getter in the slot
-# `jl_pgcstack_func_slot`, or that merged with the fast path's value (`phi`)
-is_pgcstack(v) = (v isa LLVM.CallInst && (c = LLVM.called_operand(v); c isa LLVM.LoadInst &&
-                     (g = LLVM.operands(c)[1]; g isa LLVM.GlobalVariable && occursin("pgcstack_func_slot", LLVM.name(g))))) ||
-                 (v isa LLVM.PHIInst && any(((x, _),) -> is_pgcstack(x), LLVM.incoming(v)))
+# `jl_pgcstack_func_slot`, or that merged with the fast path's value (`phi`; a loop's `phi` can
+# reach itself, so each is followed once)
+is_pgcstack(v, seen = Set{LLVM.API.LLVMValueRef}()) =
+    (v isa LLVM.CallInst && (c = LLVM.called_operand(v); c isa LLVM.LoadInst &&
+        (g = LLVM.operands(c)[1]; g isa LLVM.GlobalVariable && occursin("pgcstack_func_slot", LLVM.name(g))))) ||
+    (v isa LLVM.PHIInst && !(v.ref in seen) && (push!(seen, v.ref); any(((x, _),) -> is_pgcstack(x, seen), LLVM.incoming(v))))
 # The thread state, as Julia's code generation loads it: `load ptr, (getelementptr i8, %pgcstack, 16)`
 is_ptls_load(v) = v isa LLVM.LoadInst && (g = LLVM.operands(v)[1]; g isa LLVM.GetElementPtrInst &&
     length(LLVM.operands(g)) == 2 && is_pgcstack(LLVM.operands(g)[1]) &&
@@ -174,8 +178,8 @@ is_ptls_load(v) = v isa LLVM.LoadInst && (g = LLVM.operands(v)[1]; g isa LLVM.Ge
     ptls_offset_slots!(mod, windows) -> Vector{GPUCompiler.Relocation}
 
 Replace the constant offset of every `getelementptr` from the thread state into one of the
-blocks of `ptls_blocks` (`gc_state` and the fields after it, `current_task` and the fields
-after it) with a load from the block's slot (`jl_gc_state_offset`, `jl_current_task_offset`)
+blocks of `ptls_blocks` (`gc_state` and the fields after it, `current_task` with `defer_signal`
+before it and the fields after it) with a load from the block's slot (`jl_gc_state_offset`, `jl_current_task_offset`)
 plus the field's offset in the block, and return the slots' records (none for a block no code
 uses). Any other constant offset into the thread state, besides those of the fields before the
 first cache-aligned one (the safepoint's, `rngseed`), is refused: the library would address a
@@ -191,9 +195,9 @@ function ptls_offset_slots!(mod::LLVM.Module, windows::Bool)
         (length(ops) == 2 && is_ptls_load(ops[1]) && ops[2] isa LLVM.ConstantInt) || continue
         offset = convert(Int, ops[2])
         0 <= offset < PTLS_FIXED_END && continue
-        b = findfirst(((_, host, n),) -> host <= offset < host + n, blocks)
+        b = findfirst(((_, host, n, back),) -> host - back <= offset < host + n, blocks)
         b === nothing && error("A field of the thread state at offset $offset, whose place on another system isn't known, in $(LLVM.name(f))")
-        name, host, _ = blocks[b]
+        name, host, _, _ = blocks[b]
         gv = get!(gvs, name) do
             gv = LLVM.GlobalVariable(mod, i64, name)
             LLVM.initializer!(gv, LLVM.null(i64))

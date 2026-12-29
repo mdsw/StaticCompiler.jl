@@ -27,5 +27,6 @@ include("fingerprints.jl")
 include("index.jl")
 include("thread_state.jl")
 include("load.jl")
+include("precompile.jl")
 
 end

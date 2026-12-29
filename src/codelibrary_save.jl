@@ -56,7 +56,10 @@ function link_code_library(object::AbstractString, output::AbstractString, tripl
         dir === nothing && throw(ArgumentError("a code library for Windows is linked against the import libraries of a Windows Julia $VERSION: give `julia_libdir`, its `lib` folder"))
         machine = arch in ("x86_64", "amd64") ? "i386pep" : arch in ("aarch64", "arm64") ? "arm64pe" :
                   throw(ArgumentError("no machine of PE is known for $arch"))
-        libs = [joinpath(dir, "libjulia-internal.dll.a"), joinpath(dir, "libjulia.dll.a"), joinpath(dir, "julia", "libmsvcrt.a")]
+        # openlibm: the C maths functions code generation calls (rint, for `round`), as the
+        # system image's do
+        libs = [joinpath(dir, "libjulia-internal.dll.a"), joinpath(dir, "libjulia.dll.a"),
+                joinpath(dir, "julia", "libopenlibm.dll.a"), joinpath(dir, "julia", "libmsvcrt.a")]
         foreach(l -> isfile(l) || throw(ArgumentError("$l is missing")), libs)
         run(`$(lld()) -flavor gnu -m $machine $threads -shared --no-insert-timestamp -e DllMainCRTStartup -o $output $object $libs`)
     elseif sys === :macos
@@ -158,6 +161,6 @@ function save_code_library(dir::AbstractString, name::AbstractString, lib::CodeL
     end
     fns = [(; f..., calls = sort!(collect(fn_calls[i]))) for (i, f) in enumerate(fns)]
     L.write_index(joinpath(dir, name * ".index"),
-                  (; format = L.INDEX_FORMAT, julia = string(VERSION), lib.triple, slots, deps, fns))
+                  convert(L.Index, (; format = L.INDEX_FORMAT, julia = string(VERSION), lib.triple, slots, deps, fns)))
     return output
 end

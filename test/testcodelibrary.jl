@@ -176,7 +176,9 @@ cl_drive(p::String) = splitdrive(p)[1]
     ir = Ref("")
     lib = compile_code_library(mis; prefix = "clfold_", finish_module = mod -> (ir[] = string(mod)))
     @test lib.functions[1].ci.rettype === Int && lib.functions[1].ci.rettype_const == (Sys.iswindows() ? 1 : 2)
-    @test named(lib, :splitdrive)
+    # (a function of its own only where it isn't inlined: Windows' regex match; elsewhere it's
+    # `("", path)`, inlined into the caller)
+    Sys.iswindows() && @test named(lib, :splitdrive)
     @test !occursin("apply_generic", spec1(ir[], "clfold_"))
     # dynamic: real calls, which the loading process dispatches to its own methods
     is_platform(m::Method) = (m.module === Base.Sys && m.name === :iswindows) || m.name === :splitdrive

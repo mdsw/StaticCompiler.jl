@@ -21,6 +21,7 @@ function enc(@nospecialize o)
     o isa Method && return (:Meth, o.sig)
     o isa Core.Binding && return (:B, fullname(o.globalref.mod), o.globalref.name)
     o isa Core.MethodTable && return (:MT, fullname(o.module), o.name)
+    o isa ImageCode && return (:X, enc(o.mi), enc(o.rettype))
     # `Vararg` and `Vararg{T,N}`: not types, and Serialization can't make one again
     # a type's name: Serialization would make a new type with it
     o isa Core.TypeName && return (:TN, o.wrapper)
@@ -104,6 +105,7 @@ function dec(@nospecialize e)
     k === :B && return ccall(:jl_get_module_binding, Ref{Core.Binding}, (Any, Any, Cint),
                              resolve_module(e[2]), e[3], 1)
     k === :MT && return getglobal(resolve_module(e[2]), e[3])
+    k === :X && return ImageCode(dec(e[2])::Core.MethodInstance, dec(e[3]))
     k === :TN && return Base.unwrap_unionall(e[2]).name
     k === :VA && return e[2] === nothing ? Vararg : e[3] === nothing ? Vararg{e[2]} : Vararg{e[2], e[3]}
     error("unknown name kind $k")
@@ -171,6 +173,9 @@ function packages_of_name(@nospecialize(e), out = Set{Tuple{String,String}}())
         m = try resolve_module(e[2]) catch; nothing end
         m === nothing || packages_of(m, out)
         k === :G && m !== nothing && isdefined(m, e[3]) && packages_of(getglobal(m, e[3]), out)
+    elseif k === :X
+        packages_of_name(e[2], out)
+        packages_of_name(e[3], out)
     elseif k === :MI
         packages_of_name(e[2], out)
         packages_of(e[3], out)

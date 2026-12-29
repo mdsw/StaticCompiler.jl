@@ -291,3 +291,58 @@ end
         filter!(p -> p != dir && p != loader, LOAD_PATH)
     end
 end
+
+@testset "Code libraries: calling the system image's code" begin
+    dir = mktempdir()
+    loader = joinpath(pkgdir(StaticCompiler), "lib")
+    mkpath(joinpath(dir, "CLImg", "src"))
+    write(joinpath(dir, "CLImg", "src", "CLImg.jl"), """
+        module CLImg
+        struct Word; text::String; n::Int; end
+        function count_words(text::String)
+            d = Dict{String,Int}()
+            for w in split(text)
+                d[w] = get(d, w, 0) + 1
+            end
+            ws = [Word(k, v) for (k, v) in d]
+            sort!(ws; by = w -> (-w.n, w.text))
+            io = IOBuffer()
+            for w in ws
+                println(io, rpad(w.text, 6), lpad(w.n, 3), " ", 1.5 * w.n)
+            end
+            return String(take!(io))
+        end
+        end
+        """)
+    sep = Sys.iswindows() ? ';' : ':'
+    pushfirst!(LOAD_PATH, dir, loader)
+    try
+        @eval using CLImg
+        mi = StaticCompiler.GPUCompiler.methodinstance(typeof(CLImg.count_words), Tuple{String})
+        full = compile_code_library([mi])
+        lib = compile_code_library([mi]; image_code = :call)
+        @test isempty(full.image)
+        @test !isempty(lib.image)
+        @test length(lib.functions) < length(full.functions)
+        @test any(f -> f.mi === mi, lib.functions)        # the entry is carried
+        @test all(m -> !any(f -> f.mi === m, lib.functions), lib.image)
+        @test_throws ArgumentError compile_code_library([mi]; image_code = :other)
+        out = joinpath(dir, "out")
+        path = save_code_library(out, "CLImg", lib)
+        script = """
+            using CLImg
+            using CodeLibraryLoader: CodeLibraryLoader as L
+            l = L.load($(repr(path)))
+            L.bind!(l)
+            println("bound=", L.isbound(Base.method_instance(CLImg.count_words, (String,))))
+            println("out=", repr(CLImg.count_words(Base.inferencebarrier("b a b c b a"))))
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                     "JULIA_LOAD_PATH" => join([dir, loader, "@stdlib"], sep))
+        res = Dict(split(l, '='; limit = 2) for l in eachline(cmd) if occursin('=', l))
+        @test res["bound"] == "true"
+        @test res["out"] == repr("b       3 4.5\na       2 3.0\nc       1 1.5\n")
+    finally
+        filter!(p -> p != dir && p != loader, LOAD_PATH)
+    end
+end

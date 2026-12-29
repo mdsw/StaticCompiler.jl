@@ -67,7 +67,9 @@ no real C global; resolve every slot with [`code_library_slot_word`](@ref).
 
 `uses` has, for each global and function of the object, the functions whose code refers to it;
 `returns`, for each method instance whose code left calls to dynamic dispatch with a result type
-the `call_policy` vouched for, those calls' signatures and types. [`save_code_library`](@ref)
+the `call_policy` vouched for, those calls' signatures and types. `image` has the method
+instances whose code the library calls in the loading process's images instead of carrying it
+(`image_code = :call`). [`save_code_library`](@ref)
 writes both into the index, for the loading process's check.
 """
 struct CodeLibrary
@@ -77,11 +79,12 @@ struct CodeLibrary
     slots::Vector{GPUCompiler.Relocation}
     uses::Dict{String,Set{String}}
     returns::IdDict{Core.MethodInstance,Set{Tuple{Any,Any}}}
+    image::Vector{Core.MethodInstance} # called in the loading process's images, not carried
 end
 
 """
     compile_code_library(mis; target = StaticTarget(), prefix = "jl", finish_module = identity,
-                         call_policy = nothing) -> CodeLibrary
+                         call_policy = nothing, image_code = :compile) -> CodeLibrary
 
 Compile the method instances `mis`, and every function they call that Julia compiles with them,
 into one object for `target`'s machine: native code that runs on the Julia runtime of the process
@@ -100,12 +103,20 @@ For a library built on one system for another: `Sys.iswindows()` and the like an
 target, and the methods that read the system or are defined differently on each left to the
 loading process. An entry in `mis` is compiled whatever the policy says.
 
+`image_code`: what to do with a function whose code this Julia already has in an image (its
+system image, or a package image), the same method instance with the same result type.
+`:compile` (the default) carries it, so that the library has everything its functions call;
+`:call` leaves it out, and the library calls the loading process's own code for it, through a
+slot its loader fills (`ImageCode`). Where that process has no such code, the functions that call
+it aren't bound. An image that differs on the target (another system's methods) only costs those.
+
 The code is tied to the Julia version that compiles it: its runtime calls, object layouts and
 code instances are those of this version.
 """
 function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         target::StaticTarget = StaticTarget(), prefix::AbstractString = "jl", finish_module = identity,
-        call_policy = nothing)
+        call_policy = nothing, image_code::Symbol = :compile)
+    image_code in (:compile, :call) || throw(ArgumentError("image_code is :compile or :call, not $(repr(image_code))"))
     m = target.machine
     # Julia's code generation makes the IR for the machine of `codegen_library_machine`; a
     # retargeted library's IR is then given the target's triple, and its object made by an `llc`
@@ -134,6 +145,8 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         job = GPUCompiler.CompilerJob(first(entries), config)
         mod, meta = GPUCompiler.compile(:llvm, job)
         relocs = meta.relocations
+        image = Core.MethodInstance[]
+        image_targets = Dict{String,CodeLibraryLoader.ImageCode}()
         # in the order asked for, then the callees (`compiled` is a dictionary)
         order = Dict(mi => i for (i, mi) in enumerate(entries))
         compiled = sort!(collect(meta.compiled); by = p -> (get(order, p[1], typemax(Int)), string(p[1].specTypes)))
@@ -143,8 +156,18 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
             f = f === nothing || isempty(LLVM.blocks(f)) ? nothing : f
             s = s === nothing || isempty(LLVM.blocks(s)) ? nothing : s
             f === nothing && s === nothing && continue
-            i = length(fns) + 1
             kind = s === nothing ? :none : startswith(LLVM.name(s), "japi1_") ? :japi1 : :specsig
+            if image_code === :call && in_image(cmi, c.ci, s, kind)
+                # the loading process's own code: called through a slot, not carried, not bound
+                push!(image, cmi)
+                name = IMAGE_SLOT_PREFIX * string(length(image))
+                image_targets[name] = CodeLibraryLoader.ImageCode(cmi, c.ci.rettype)
+                image_thunk!(s, image_slot(mod, length(image)))
+                LLVM.linkage!(s, LLVM.API.LLVMInternalLinkage)
+                f === nothing || LLVM.linkage!(f, LLVM.API.LLVMInternalLinkage)
+                continue
+            end
+            i = length(fns) + 1
             push!(fns, CodeLibraryFunction(cmi, c.ci, export_function!(f, "$(prefix)invoke_$i"),
                                            export_function!(s, "$(prefix)spec_$i"), kind))
         end
@@ -161,6 +184,8 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         end
         # allocation pool offsets: read from slots, so that the code allocates right on any machine
         pools = pool_offset_slots!(mod, windows)
+        # the code of the loading process's images that the library calls
+        append!(pools, image_slots!(mod, image_targets, windows))
         # and the offsets of thread-state fields that move between systems (`gc_state`, which
         # GC-safe `ccall`s set; `current_task` and the scheduler's fields after it)
         append!(pools, ptls_offset_slots!(mod, windows))
@@ -179,7 +204,7 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
                 Vector{UInt8}(LLVM.emit(tm, mod, LLVM.API.LLVMObjectFile))
             end
         end
-        return CodeLibrary(m.triple, obj, fns, sort!([relocs.records; pools]; by = r -> (r.name, r.offset)), uses, returns)
+        return CodeLibrary(m.triple, obj, fns, sort!([relocs.records; pools]; by = r -> (r.name, r.offset)), uses, returns, image)
     end
 end
 

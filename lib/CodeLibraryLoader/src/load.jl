@@ -187,6 +187,20 @@ function fill_slots!(lib::LoadedLibrary)
             lib.slot_why[k] = first(sprint(showerror, err), 200)
             continue
         end
+        if something(o) isa ImageCode
+            # a word, not an object: the entry point of this process's own code
+            x = something(o)::ImageCode
+            ci = native_code_instance(x.mi, x.rettype)
+            if ci === nothing
+                lib.slots[k] = UNRESOLVED
+                lib.slot_why[k] = first(string("no compiled code here for ", x.mi.specTypes, " returning ", x.rettype), 200)
+                continue
+            end
+            push!(lib.roots, ci)
+            unsafe_store!(Ptr{Ptr{Cvoid}}(dlsym(lib.handle, name)), ci.specptr)
+            lib.slots[k] = FILLED
+            continue
+        end
         box = Any[something(o)]
         push!(lib.roots, box)
         unsafe_store!(Ptr{Ptr{Cvoid}}(dlsym(lib.handle, name)), unsafe_load(Ptr{Ptr{Cvoid}}(pointer(box))))

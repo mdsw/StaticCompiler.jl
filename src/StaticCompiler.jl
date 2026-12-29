@@ -32,6 +32,7 @@ include("codelibrary_pools.jl")
 # the loader's names and fingerprints, which the index is written with (the loader itself is the
 # package in lib/CodeLibraryLoader, which needs nothing but Julia)
 include(joinpath(@__DIR__, "..", "lib", "CodeLibraryLoader", "src", "CodeLibraryLoader.jl"))
+include("codelibrary_image.jl")
 include("codelibrary_save.jl")
 
 # Convert entry into a consistently-typed Vector{Tuple}

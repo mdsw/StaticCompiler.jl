@@ -7,7 +7,9 @@
 #   julia    the Julia version that compiled the code (the only one that may load it)
 #   triple   the target triple
 #   slots    per slot: (global's name, serialized name of its target, packages it needs)
-#            the target is `(:C, symbol, offset)` for a word at a C global of the runtime
+#            the target is `(:C, symbol, offset)` for a word at a C global of the runtime, or
+#            `(:X, mi, rettype)` for the entry point of this process's own code for `mi`
+#            (`ImageCode`: code the library calls instead of carrying)
 #   deps     per dependency, once per library: (kind, key, fingerprint, ref) (`dep_closure`)
 #   fns      per function: (; label, kind, invoke, spec, deps, calls, slots, packages, blob)
 #            kind :specsig, :japi1 or :none; invoke and spec the exported names of its
@@ -17,7 +19,7 @@
 #            dispatch
 
 "The format of the index that this version of the loader reads and the build writes."
-const INDEX_FORMAT = 3
+const INDEX_FORMAT = 4
 
 """
     write_index(path, index)

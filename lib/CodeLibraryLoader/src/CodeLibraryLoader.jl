@@ -22,6 +22,7 @@ using Serialization
 
 export bind!, bind_on_load!, isbound
 
+include("image.jl")
 include("names.jl")
 include("fingerprints.jl")
 include("index.jl")

@@ -69,6 +69,13 @@ cl_safe(s::String) = @ccall gc_safe = true strlen(s::Cstring)::Csize_t # sets gc
     @test code_library_slot_word(CGlobalRef(:jl_gc_state_offset)) == off
     @test !occursin(Regex("getelementptr inbounds( nuw)? i8, ptr %ptls_load[0-9]*, i64 $off\\b"), ir[])
     @test code_library_slot_word(CGlobalRef(:jl_nothing)) == UInt(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), nothing))
+    # the loader fills the slots the same way, the thread-local offset included (a C global that
+    # macOS's runtime doesn't export; code built on the target's architecture reads it)
+    for s in (:jl_image_tls_offset, :jl_pgcstack_func_slot, :jl_gc_state_offset, :jl_gc_pool_offset_16, :jl_nothing)
+        @test StaticCompiler.CodeLibraryLoader.slot_word(s, 0) == code_library_slot_word(CGlobalRef(s))
+    end
+    @test StaticCompiler.CodeLibraryLoader.slot_word(:jl_image_tls_offset, 0) ==
+          reinterpret(UInt, unsafe_load(cglobal(:jl_tls_offset, Int)))
 
     # the object defines the exported names (a loader finds them by name)
     path = joinpath(mktempdir(), "codelib.o")

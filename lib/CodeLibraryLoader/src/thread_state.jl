@@ -40,7 +40,12 @@ runtime's C global `symbol`, or one of the thread-state offsets StaticCompiler m
 """
 function slot_word(sym::Symbol, offset::Int)
     s = String(sym)
-    if offset == 0 && (sym === :jl_pgcstack_func_slot || sym === :jl_pgcstack_key_slot)
+    if offset == 0 && sym === :jl_image_tls_offset
+        # this Julia's thread-local offset, as is: code built on the target's own architecture
+        # tests it for -1 and takes the getter's path then (GPUCompiler's `jit_slot_word`); not a
+        # C global the runtime exports on every system (none on macOS)
+        return reinterpret(UInt, unsafe_load(cglobal(:jl_tls_offset, Int)))
+    elseif offset == 0 && (sym === :jl_pgcstack_func_slot || sym === :jl_pgcstack_key_slot)
         func, key = Ref{Ptr{Cvoid}}(C_NULL), Ref{UInt}(0)
         ccall(:jl_pgcstack_getkey, Cvoid, (Ptr{Ptr{Cvoid}}, Ptr{UInt}), func, key)
         return sym === :jl_pgcstack_func_slot ? UInt(func[]) : key[]

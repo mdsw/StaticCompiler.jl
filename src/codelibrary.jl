@@ -16,6 +16,7 @@ struct CodeLibraryTarget <: GPUCompiler.AbstractCompilerTarget
 end
 struct CodeLibraryParams <: GPUCompiler.AbstractCompilerParams
     call_policy::Any # `nothing` or `compile_code_library`'s `call_policy`
+    entries::Vector{Core.MethodInstance} # every method instance asked for, compiled in one job
 end
 module CodeLibraryRuntime end # (the code uses the Julia runtime, so there is no runtime library to link)
 
@@ -28,18 +29,15 @@ GPUCompiler.can_throw(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = true
 GPUCompiler.runtime_module(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = CodeLibraryRuntime
 GPUCompiler.relocation_lowering(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = :patch
 GPUCompiler.call_policy(job::GPUCompiler.CompilerJob{CodeLibraryTarget}) = job.config.params.call_policy
+GPUCompiler.entry_sources(job::GPUCompiler.CompilerJob{CodeLibraryTarget}) = job.config.params.entries
+# every function Julia emits for the job is a code instance of the library, not only the entries
+GPUCompiler.keep_compiled(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = true
+# Julia's own methods and nothing else: no overlay tables, not even GPUCompiler's empty one, so
+# that inference records the edges Julia's would (an overlay table adds an edge per lookup, that
+# no method was added to it), and the code can be bound into Julia's own cache
+GPUCompiler.method_tables(@nospecialize(job::GPUCompiler.CompilerJob{CodeLibraryTarget})) = ()
 GPUCompiler.method_table_view(@nospecialize(job::GPUCompiler.CompilerJob{CodeLibraryTarget})) =
-    GPUCompiler.stack_method_tables(job.world, GPUCompiler.method_tables(job)...)
-
-# Every function Julia emits for a job is a code instance of the library, not only the job's
-# entry, so keep them all, with their `jfptr` wrappers, through internalizing and optimizing.
-# (Until GPUCompiler can be asked to keep every compiled function.)
-function GPUCompiler.finish_module!(::GPUCompiler.CompilerJob{CodeLibraryTarget}, mod::LLVM.Module, entry::LLVM.Function)
-    keep = [f for f in LLVM.functions(mod) if !isempty(LLVM.blocks(f)) &&
-            any(p -> startswith(LLVM.name(f), p), ("julia_", "jfptr_", "japi1_"))]
-    union!(mod.used, keep)
-    return entry
-end
+    GPUCompiler.stack_method_tables(job.world)
 
 """
     CodeLibraryFunction
@@ -109,36 +107,31 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
     gputarget = CodeLibraryTarget(cg.triple, cg.cpu, cg.features)
     # (no validation: GPUCompiler's checks are for code without the full runtime, which rejects dynamic
     # calls, runtime calls and the like; code for the Julia runtime may make them)
-    config = GPUCompiler.CompilerConfig(gputarget, CodeLibraryParams(call_policy); kernel = false, entry_abi = :func,
-                                        name = nothing, validate = false, libraries = false)
+    isempty(mis) && error("No method instances to compile")
+    entries = unique(collect(mis))
+    config = GPUCompiler.CompilerConfig(gputarget, CodeLibraryParams(call_policy, entries); kernel = false,
+                                        entry_abi = :func, name = nothing, validate = false, libraries = false)
     fns = CodeLibraryFunction[]
-    seen = Set{Core.MethodInstance}()
     GPUCompiler.JuliaContext() do _
-        mod, relocs, job1 = nothing, nothing, nothing
-        for mi in mis
-            job = GPUCompiler.CompilerJob(mi, config)
-            jmod, meta = GPUCompiler.compile(:llvm, job)
-            # the first job to emit a method instance exports its functions
-            for (cmi, c) in meta.compiled
-                cmi in seen && continue
-                f = c.func === nothing ? nothing : get(LLVM.functions(jmod), c.func, nothing)
-                s = c.specfunc === nothing ? nothing : get(LLVM.functions(jmod), c.specfunc, nothing)
-                f = f === nothing || isempty(LLVM.blocks(f)) ? nothing : f
-                s = s === nothing || isempty(LLVM.blocks(s)) ? nothing : s
-                f === nothing && s === nothing && continue
-                push!(seen, cmi)
-                i = length(fns) + 1
-                kind = s === nothing ? :none : startswith(LLVM.name(s), "japi1_") ? :japi1 : :specsig
-                push!(fns, CodeLibraryFunction(cmi, c.ci, export_function!(f, "$(prefix)invoke_$i"),
-                                               export_function!(s, "$(prefix)spec_$i"), kind))
-            end
-            if mod === nothing
-                mod, relocs, job1 = jmod, meta.relocations, job
-            else
-                GPUCompiler.link_relocatable!(mod, relocs, jmod, meta.relocations)
-            end
+        # one job for all of them: one inference, and each callee compiled once
+        job = GPUCompiler.CompilerJob(first(entries), config)
+        mod, meta = GPUCompiler.compile(:llvm, job)
+        relocs = meta.relocations
+        # in the order asked for, then the callees (`compiled` is a dictionary)
+        order = Dict(mi => i for (i, mi) in enumerate(entries))
+        compiled = sort!(collect(meta.compiled); by = p -> (get(order, p[1], typemax(Int)), string(p[1].specTypes)))
+        for (cmi, c) in compiled
+            f = c.func === nothing ? nothing : get(LLVM.functions(mod), c.func, nothing)
+            s = c.specfunc === nothing ? nothing : get(LLVM.functions(mod), c.specfunc, nothing)
+            f = f === nothing || isempty(LLVM.blocks(f)) ? nothing : f
+            s = s === nothing || isempty(LLVM.blocks(s)) ? nothing : s
+            f === nothing && s === nothing && continue
+            i = length(fns) + 1
+            kind = s === nothing ? :none : startswith(LLVM.name(s), "japi1_") ? :japi1 : :specsig
+            push!(fns, CodeLibraryFunction(cmi, c.ci, export_function!(f, "$(prefix)invoke_$i"),
+                                           export_function!(s, "$(prefix)spec_$i"), kind))
         end
-        mod === nothing && error("No method instances to compile")
+        job1 = job
         # `ccall`s whose C ABI Julia lowered for the build machine's architecture
         abi = c_abi_problems(fns, arch_of(cg.triple), arch_of(m.triple))
         isempty(abi) || error("Can't make a code library for $(m.triple):\n  " * join(abi, "\n  "))

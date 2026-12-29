@@ -26,6 +26,19 @@ cl_safe(s::String) = @ccall gc_safe = true strlen(s::Cstring)::Csize_t # sets gc
     @test [f.invoke for f in lib.functions if f.invoke !== nothing] ==
           ["cltest_invoke_$i" for (i, f) in enumerate(lib.functions) if f.invoke !== nothing]
     @test all(f -> f.ci.def === f.mi || Base.Compiler.get_ci_mi(f.ci) === f.mi, lib.functions)
+    # one job for all the entries, which come first, in the order asked for
+    @test fmis[1:length(mis)] == mis
+    # edges as Julia's own inference records them: no overlay tables, so no edges to them.
+    # (Julia's own `(signature, Core.methodtable)` is for a call that no method matches.)
+    function overlay_edges(edges)
+        n = count(e -> e isa Type && occursin("GPUToolbox", string(e)), edges)
+        for j in 2:length(edges)
+            edges[j] === Core.methodtable && edges[j-1] isa Type || continue
+            isempty(Base._methods_by_ftype(edges[j-1], -1, Base.get_world_counter())) || (n += 1)
+        end
+        return n
+    end
+    @test sum(f -> overlay_edges(f.ci.edges), lib.functions) == 0
 
     # slots: Julia objects (the types that are allocated and thrown) and the runtime's C globals
     values = [r.target.value for r in lib.slots if r.target isa StaticCompiler.GPUCompiler.JuliaValueRef]

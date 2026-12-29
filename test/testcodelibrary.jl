@@ -210,3 +210,75 @@ cl_wait() = (yield(); 1)
     @test code_library_slot_word(CGlobalRef(:jl_current_task_offset)) == off
     @test unsafe_load(Ptr{Ptr{Cvoid}}(ccall(:jl_get_ptls_states, Ptr{UInt8}, ()) + off)) == pointer_from_objref(current_task())
 end
+
+# A package that ships a code library: saved, then bound by its own `__init__` in a fresh Julia
+# (CodeLibraryLoader, lib/CodeLibraryLoader), per package: a function that needs a package not
+# loaded yet waits for it
+@testset "Code libraries: saved, and bound by a package" begin
+    dir = mktempdir()
+    loader = joinpath(pkgdir(StaticCompiler), "lib")
+    for (name, src) in (("CLDep", """
+            module CLDep
+            struct T; v::Int; end
+            end
+            """),
+            ("CLPkg", """
+            module CLPkg
+            using CodeLibraryLoader
+            struct Box; v::Int; end
+            twice(n::Int) = sum(i * 2 for i in collect(1:n))
+            boxed(n::Int) = Box(n)
+            throwing(n::Int) = n < 0 ? throw(ArgumentError("negative: \$n")) : n
+            unpack(x) = x.v + 1
+            __init__() = CodeLibraryLoader.bind!(@__MODULE__)
+            end
+            """))
+        mkpath(joinpath(dir, name, "src"))
+        write(joinpath(dir, name, "src", name * ".jl"), src)
+    end
+    sep = Sys.iswindows() ? ';' : ':'
+    pushfirst!(LOAD_PATH, dir, loader)
+    try
+        @eval using CLPkg, CLDep
+        mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
+        mis = [mi(CLPkg.twice, (Int,)), mi(CLPkg.boxed, (Int,)), mi(CLPkg.throwing, (Int,)), mi(CLPkg.unpack, (CLDep.T,))]
+        lib = compile_code_library(mis)
+        out = joinpath(dir, "CLPkg", "codelib", StaticCompiler.CodeLibraryLoader.platform_folder())
+        path = save_code_library(out, "CLPkg", lib)
+        @test isfile(path) && isfile(joinpath(out, "CLPkg.index"))
+
+        script = """
+            using CLPkg
+            using CodeLibraryLoader: CodeLibraryLoader as L
+            lib = only(values(L.LIBRARIES))
+            mi(f, tt) = Base.method_instance(f, tt)
+            println("bound_twice=", L.isbound(mi(CLPkg.twice, (Int,))))
+            println("twice=", CLPkg.twice(Base.inferencebarrier(10)))
+            println("boxed=", CLPkg.boxed(Base.inferencebarrier(4)).v)
+            println("throws=", try CLPkg.throwing(-1); false catch e; e == ArgumentError("negative: -1") end)
+            println("pending=", L.counts(lib).pending)
+            println("again=", L.bind!(lib) == L.bind!(CLPkg) == L.counts(lib))
+            L.bind_on_load!(lib)
+            using CLDep
+            println("pending_after=", L.counts(lib).pending)
+            println("bound_unpack=", L.isbound(mi(CLPkg.unpack, (CLDep.T,))))
+            println("unpack=", CLPkg.unpack(Base.inferencebarrier(CLDep.T(41))))
+            println("skipped=", L.counts(lib).skipped)
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                     "JULIA_LOAD_PATH" => join([dir, loader, "@stdlib"], sep))
+        res = Dict(split(l, '='; limit = 2) for l in eachline(cmd) if occursin('=', l))
+        @test res["bound_twice"] == "true"
+        @test res["twice"] == "110"
+        @test res["boxed"] == "4"
+        @test res["throws"] == "true"
+        @test parse(Int, res["pending"]) >= 1      # unpack(::CLDep.T) waits for CLDep
+        @test res["again"] == "true"               # binding again changes nothing
+        @test res["pending_after"] == "0"
+        @test res["bound_unpack"] == "true"
+        @test res["unpack"] == "42"
+        @test res["skipped"] == "0"
+    finally
+        filter!(p -> p != dir && p != loader, LOAD_PATH)
+    end
+end

@@ -12,7 +12,7 @@ export compile_shlib, compile_executable, compile_cosmopolitan
 export static_code_llvm, static_code_typed, static_code_native, static_llvm_module, compiled_names
 export @override, @consistent_override, @device_override, @print_and_throw
 export StaticTarget, CCToolchain, LLDToolchain, CosmopolitanToolchain
-export compile_code_library, CodeLibrary, CodeLibraryFunction, code_library_slot_word
+export compile_code_library, CodeLibrary, CodeLibraryFunction, code_library_slot_word, save_code_library
 
 abstract type Toolchain end # (the field of `StaticTarget`; see toolchain.jl)
 
@@ -29,6 +29,10 @@ include("mangling.jl")
 include("codelibrary.jl")
 include("codelibrary_systems.jl")
 include("codelibrary_pools.jl")
+# the loader's names and fingerprints, which the index is written with (the loader itself is the
+# package in lib/CodeLibraryLoader, which needs nothing but Julia)
+include(joinpath(@__DIR__, "..", "lib", "CodeLibraryLoader", "src", "CodeLibraryLoader.jl"))
+include("codelibrary_save.jl")
 
 # Convert entry into a consistently-typed Vector{Tuple}
 entry_list(@nospecialize(f), @nospecialize(tt)) = Tuple[(f, tt)]

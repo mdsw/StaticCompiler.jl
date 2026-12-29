@@ -64,12 +64,19 @@ each the name of a word-sized global of the object and the target whose address 
 (`GPUCompiler.JuliaValueRef`, a Julia object, or `GPUCompiler.CGlobalRef`, the word at a C global
 of the runtime), for the loading process to resolve. The slots of allocation pool offsets name
 no real C global; resolve every slot with [`code_library_slot_word`](@ref).
+
+`uses` has, for each global and function of the object, the functions whose code refers to it;
+`returns`, for each method instance whose code left calls to dynamic dispatch with a result type
+the `call_policy` vouched for, those calls' signatures and types. [`save_code_library`](@ref)
+writes both into the index, for the loading process's check.
 """
 struct CodeLibrary
     triple::String
     object::Vector{UInt8}
     functions::Vector{CodeLibraryFunction}
     slots::Vector{GPUCompiler.Relocation}
+    uses::Dict{String,Set{String}}
+    returns::IdDict{Core.MethodInstance,Set{Tuple{Any,Any}}}
 end
 
 """
@@ -109,7 +116,17 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
     # calls, runtime calls and the like; code for the Julia runtime may make them)
     isempty(mis) && error("No method instances to compile")
     entries = unique(collect(mis))
-    config = GPUCompiler.CompilerConfig(gputarget, CodeLibraryParams(call_policy, entries); kernel = false,
+    # the result types the code relies on for the calls the policy left to dynamic dispatch, per
+    # caller, for the loading process to check against its own methods
+    returns = IdDict{Core.MethodInstance,Set{Tuple{Any,Any}}}()
+    policy = call_policy === nothing ? nothing : function (caller, m, sig, rt)
+        r = call_policy(caller, m, sig, rt)
+        if r isa Type && r !== Any && caller isa Core.MethodInstance
+            push!(get!(() -> Set{Tuple{Any,Any}}(), returns, caller), (sig, r))
+        end
+        return r
+    end
+    config = GPUCompiler.CompilerConfig(gputarget, CodeLibraryParams(policy, entries); kernel = false,
                                         entry_abi = :func, name = nothing, validate = false, libraries = false)
     fns = CodeLibraryFunction[]
     GPUCompiler.JuliaContext() do _
@@ -150,7 +167,9 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         # what Julia's code generation chose for this system, made the target's
         problems = adapt_to_system!(mod, system_of(Sys.MACHINE), system_of(m.triple))
         isempty(problems) || error("Can't make a code library for $(m.triple):\n  " * join(problems, "\n  "))
+        windows && dll_entry!(mod)
         finish_module(mod)
+        uses = referrers(mod)
         LLVM.verify(mod)
         obj = if is_retargeted(target)
             retarget!(mod, target)
@@ -160,7 +179,7 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
                 Vector{UInt8}(LLVM.emit(tm, mod, LLVM.API.LLVMObjectFile))
             end
         end
-        return CodeLibrary(m.triple, obj, fns, sort!([relocs.records; pools]; by = r -> (r.name, r.offset)))
+        return CodeLibrary(m.triple, obj, fns, sort!([relocs.records; pools]; by = r -> (r.name, r.offset)), uses, returns)
     end
 end
 

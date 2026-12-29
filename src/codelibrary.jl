@@ -14,7 +14,9 @@ struct CodeLibraryTarget <: GPUCompiler.AbstractCompilerTarget
     cpu::String
     features::String
 end
-struct CodeLibraryParams <: GPUCompiler.AbstractCompilerParams end
+struct CodeLibraryParams <: GPUCompiler.AbstractCompilerParams
+    call_policy::Any # `nothing` or `compile_code_library`'s `call_policy`
+end
 module CodeLibraryRuntime end # (the code uses the Julia runtime, so there is no runtime library to link)
 
 GPUCompiler.llvm_triple(t::CodeLibraryTarget) = t.triple
@@ -25,6 +27,7 @@ GPUCompiler.uses_julia_runtime(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = t
 GPUCompiler.can_throw(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = true
 GPUCompiler.runtime_module(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = CodeLibraryRuntime
 GPUCompiler.relocation_lowering(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = :patch
+GPUCompiler.call_policy(job::GPUCompiler.CompilerJob{CodeLibraryTarget}) = job.config.params.call_policy
 GPUCompiler.method_table_view(@nospecialize(job::GPUCompiler.CompilerJob{CodeLibraryTarget})) =
     GPUCompiler.stack_method_tables(job.world, GPUCompiler.method_tables(job)...)
 
@@ -72,7 +75,8 @@ struct CodeLibrary
 end
 
 """
-    compile_code_library(mis; target = StaticTarget(), prefix = "jl", finish_module = identity) -> CodeLibrary
+    compile_code_library(mis; target = StaticTarget(), prefix = "jl", finish_module = identity,
+                         call_policy = nothing) -> CodeLibrary
 
 Compile the method instances `mis`, and every function they call that Julia compiles with them,
 into one object for `target`'s machine: native code that runs on the Julia runtime of the process
@@ -83,11 +87,20 @@ the code refers to is a slot, a global for the loader to fill.
 `finish_module(mod)` can change the LLVM module before it is emitted (an entry point for a
 shared library, say).
 
+`call_policy`, a function `(caller, m, sig, rt) -> nothing | :dynamic | T | Some(value)` (see
+`GPUCompiler.call_policy`), decides about calls that may reach the method `m`: as inferred, left
+to dynamic dispatch (the loading process then runs its own method; its result `Any` or a type
+`T` the policy vouches for), or answered with a constant.
+For a library built on one system for another: `Sys.iswindows()` and the like answered for the
+target, and the methods that read the system or are defined differently on each left to the
+loading process. An entry in `mis` is compiled whatever the policy says.
+
 The code is tied to the Julia version that compiles it: its runtime calls, object layouts and
 code instances are those of this version.
 """
 function compile_code_library(mis::AbstractVector{Core.MethodInstance};
-        target::StaticTarget = StaticTarget(), prefix::AbstractString = "jl", finish_module = identity)
+        target::StaticTarget = StaticTarget(), prefix::AbstractString = "jl", finish_module = identity,
+        call_policy = nothing)
     m = target.machine
     # Julia's code generation makes the IR for the machine of `codegen_library_machine`; a
     # retargeted library's IR is then given the target's triple, and its object made by an `llc`
@@ -96,7 +109,7 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
     gputarget = CodeLibraryTarget(cg.triple, cg.cpu, cg.features)
     # (no validation: GPUCompiler's checks are for code without the full runtime, which rejects dynamic
     # calls, runtime calls and the like; code for the Julia runtime may make them)
-    config = GPUCompiler.CompilerConfig(gputarget, CodeLibraryParams(); kernel = false, entry_abi = :func,
+    config = GPUCompiler.CompilerConfig(gputarget, CodeLibraryParams(call_policy); kernel = false, entry_abi = :func,
                                         name = nothing, validate = false, libraries = false)
     fns = CodeLibraryFunction[]
     seen = Set{Core.MethodInstance}()
@@ -138,8 +151,9 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         end
         # allocation pool offsets: read from slots, so that the code allocates right on any machine
         pools = pool_offset_slots!(mod, windows)
-        # and the offset of `gc_state`, which GC-safe `ccall`s set
-        append!(pools, gc_state_slot!(mod, windows))
+        # and the offsets of thread-state fields that move between systems (`gc_state`, which
+        # GC-safe `ccall`s set; `current_task` and the scheduler's fields after it)
+        append!(pools, ptls_offset_slots!(mod, windows))
         # what Julia's code generation chose for this system, made the target's
         problems = adapt_to_system!(mod, system_of(Sys.MACHINE), system_of(m.triple))
         isempty(problems) || error("Can't make a code library for $(m.triple):\n  " * join(problems, "\n  "))

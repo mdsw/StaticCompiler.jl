@@ -66,8 +66,9 @@ end
 The word that belongs in a slot of a [`CodeLibrary`](@ref), in the current Julia process: an
 allocation pool offset for `CGlobalRef(:jl_gc_pool_offset_<size>)`, which Julia's code
 generation itself gets from `jl_gc_classify_pools`; otherwise what
-`GPUCompiler.resolve_relocation_target` gives. `CGlobalRef(:jl_gc_state_offset)` gets the
-offset of `gc_state` in the thread state, measured (see `gc_state_offset`).
+`GPUCompiler.resolve_relocation_target` gives. `CGlobalRef(:jl_gc_state_offset)` and
+`CGlobalRef(:jl_current_task_offset)` get the offsets of `gc_state` and `current_task` in the
+thread state, measured (see `gc_state_offset` and `current_task_offset`).
 """
 function code_library_slot_word(target::GPUCompiler.CGlobalRef)
     s = String(target.symbol)
@@ -75,6 +76,8 @@ function code_library_slot_word(target::GPUCompiler.CGlobalRef)
         return UInt(pool_offset(parse(Int, s[ncodeunits(POOL_OFFSET_PREFIX)+1:end])))
     elseif target.library === nothing && target.offset == 0 && s == GC_STATE_OFFSET
         return UInt(gc_state_offset())
+    elseif target.library === nothing && target.offset == 0 && s == CURRENT_TASK_OFFSET
+        return UInt(current_task_offset())
     end
     return GPUCompiler.resolve_relocation_target(target)
 end
@@ -90,14 +93,27 @@ function pool_offset(osize::Int)
     return Int(offset)
 end
 
-# `gc_state`. A GC-safe `ccall` (`@ccall gc_safe=true ...`) sets the thread's `gc_state` before
-# the call and restores it after; Julia's code generation addresses it as a constant offset from
-# the thread state (`ptls`), which moves with the same cache-line alignment as the pools (128 on
-# x86-64 and AArch64 Linux, 256 on arm64 macOS). No function of Julia's gives that offset (its
-# helpers are inline in the headers), so `gc_state_offset` measures it.
+# Fields of the thread state past its first cache-aligned one. Julia's code generation addresses
+# them as constant offsets from the thread state (`ptls`), and they move with the cache-line
+# alignment (`JL_CACHE_BYTE_ALIGNMENT`, 128 on arm64 macOS and 64 elsewhere) and with the
+# system (fields that only some systems have). Two blocks of fields keep their offsets from
+# their first field on every 64-bit system; the first field's offset is a slot:
+# - `gc_state` and the fields after it in its cache line (`in_pure_callback`, `in_finalizer`,
+#   `disable_gc`, `finalizers_inhibited`). A GC-safe `ccall` (`@ccall gc_safe=true ...`) sets
+#   `gc_state` around the call. 128 on x86-64 and AArch64 Linux, 256 on arm64 macOS.
+# - `current_task` and the fields after it, up to `io_wait` (`next_task`, `previous_task`,
+#   `root_task`, ...; the scheduler's `wait` reads `next_task`). After `gc_tls`, so it moves
+#   with the cache-aligned work-stealing queues in it.
+# No function of Julia's gives these offsets (its helpers are inline in the headers), so the
+# loader measures them.
 
 const GC_STATE_OFFSET = "jl_gc_state_offset"
-const PTLS_SAFEPOINT = 16 # `ptls->safepoint`: the same on every 64-bit system, left as it is
+const GC_STATE_BLOCK = 12     # gc_state (int8), 3 int16, an int
+const CURRENT_TASK_OFFSET = "jl_current_task_offset"
+const CURRENT_TASK_BLOCK = 96 # 11 pointers or sizes, 2 sig_atomic_t
+# the fields before the first cache-aligned one, `tid`, `threadpoolid`, `rngseed` and `safepoint`,
+# are at the same offsets on every 64-bit system: left as they are
+const PTLS_FIXED_END = 24
 
 """
     gc_state_offset() -> Int
@@ -115,6 +131,35 @@ function gc_state_offset()
     return hits[1]
 end
 
+"""
+    current_task_offset() -> Int
+
+The offset of `current_task` in this process's thread state, measured: the first word that holds
+the running task, with the thread's root task in `root_task` 24 bytes on, and that holds the
+running task in another task too. On a thread other than the main one, call it in the thread's
+root task.
+"""
+function current_task_offset()
+    # (read word by word only up to the first candidate, to stay inside the thread state)
+    word(k) = unsafe_load(ccall(:jl_get_ptls_states, Ptr{UInt}, ()) + k)
+    # (the main thread's root task is `Base.roottask`; on another thread, run this in its root task)
+    cur = UInt(pointer_from_objref(current_task()))
+    root = Threads.threadid() == 1 ? UInt(pointer_from_objref(Base.roottask)) : cur
+    k = findfirst(k -> word(k) == cur && word(k + 24) == root, 0:8:8192)
+    k === nothing && error("Can't find current_task in the thread state")
+    k = 8(k - 1)
+    t = Task(() -> word(k) == UInt(pointer_from_objref(current_task())))
+    t.sticky = true # on this thread
+    schedule(t)
+    fetch(t) || error("Can't find current_task in the thread state (not the running task at $k)")
+    return k
+end
+
+# the thread state's offsets that are slots: the slot's name, the field's offset here, how far its
+# block reaches
+ptls_blocks() = ((GC_STATE_OFFSET, gc_state_offset(), GC_STATE_BLOCK),
+                 (CURRENT_TASK_OFFSET, current_task_offset(), CURRENT_TASK_BLOCK))
+
 # The task's GC stack, as Julia's code generation gets it: a call of the getter in the slot
 # `jl_pgcstack_func_slot`, or that merged with the fast path's value (`phi`)
 is_pgcstack(v) = (v isa LLVM.CallInst && (c = LLVM.called_operand(v); c isa LLVM.LoadInst &&
@@ -126,41 +171,48 @@ is_ptls_load(v) = v isa LLVM.LoadInst && (g = LLVM.operands(v)[1]; g isa LLVM.Ge
     (c = LLVM.operands(g)[2]; c isa LLVM.ConstantInt && convert(Int, c) == 16))
 
 """
-    gc_state_slot!(mod, windows) -> Vector{GPUCompiler.Relocation}
+    ptls_offset_slots!(mod, windows) -> Vector{GPUCompiler.Relocation}
 
-Replace the constant offset of every `getelementptr` from the thread state to `gc_state` with a
-load from the slot `jl_gc_state_offset`, and return its record (none if no code sets `gc_state`).
-Any other constant offset into the thread state, besides the safepoint's, is refused: the
-library would address a field whose place it can't know.
+Replace the constant offset of every `getelementptr` from the thread state into one of the
+blocks of `ptls_blocks` (`gc_state` and the fields after it, `current_task` and the fields
+after it) with a load from the block's slot (`jl_gc_state_offset`, `jl_current_task_offset`)
+plus the field's offset in the block, and return the slots' records (none for a block no code
+uses). Any other constant offset into the thread state, besides those of the fields before the
+first cache-aligned one (the safepoint's, `rngseed`), is refused: the library would address a
+field whose place it can't know.
 """
-function gc_state_slot!(mod::LLVM.Module, windows::Bool)
-    host = gc_state_offset() # this Julia's, which compiled the module
+function ptls_offset_slots!(mod::LLVM.Module, windows::Bool)
+    blocks = ptls_blocks() # this Julia's, which compiled the module
     i64 = LLVM.Int64Type()
-    gv = nothing
+    gvs = Dict{String,LLVM.GlobalVariable}()
     for f in LLVM.functions(mod), bb in LLVM.blocks(f), inst in collect(LLVM.instructions(bb))
         inst isa LLVM.GetElementPtrInst || continue
         ops = LLVM.operands(inst)
         (length(ops) == 2 && is_ptls_load(ops[1]) && ops[2] isa LLVM.ConstantInt) || continue
         offset = convert(Int, ops[2])
-        offset == PTLS_SAFEPOINT && continue
-        offset == host || error("A field of the thread state at offset $offset (not gc_state, $host), in $(LLVM.name(f))")
-        if gv === nothing
-            gv = LLVM.GlobalVariable(mod, i64, GC_STATE_OFFSET)
+        0 <= offset < PTLS_FIXED_END && continue
+        b = findfirst(((_, host, n),) -> host <= offset < host + n, blocks)
+        b === nothing && error("A field of the thread state at offset $offset, whose place on another system isn't known, in $(LLVM.name(f))")
+        name, host, _ = blocks[b]
+        gv = get!(gvs, name) do
+            gv = LLVM.GlobalVariable(mod, i64, name)
             LLVM.initializer!(gv, LLVM.null(i64))
             gv.externally_initialized = true
             LLVM.linkage!(gv, LLVM.API.LLVMWeakODRLinkage)
             LLVM.visibility!(gv, LLVM.API.LLVMProtectedVisibility)
             windows && LLVM.dllstorage!(gv, LLVM.API.LLVMDLLExportStorageClass)
             push!(mod.used, gv)
+            gv
         end
         LLVM.@dispose builder = LLVM.IRBuilder() begin
             LLVM.position!(builder, LLVM.before(inst))
-            word = LLVM.load!(builder, i64, gv, "gc_state_offset")
+            word = LLVM.load!(builder, i64, gv, name)
             LLVM.alignment!(word, 8)
             LLVM.metadata(word)[LLVM.MD_invariant_load] = LLVM.MDNode(LLVM.Metadata[])
+            offset == host || (word = LLVM.add!(builder, word, LLVM.ConstantInt(i64, offset - host)))
             LLVM.API.LLVMSetOperand(inst, 1, word)
         end
     end
-    gv === nothing && return GPUCompiler.Relocation[]
-    return [GPUCompiler.Relocation(GPUCompiler.SlotSite, GC_STATE_OFFSET, 0, GPUCompiler.CGlobalRef(Symbol(GC_STATE_OFFSET)))]
+    return [GPUCompiler.Relocation(GPUCompiler.SlotSite, name, 0, GPUCompiler.CGlobalRef(Symbol(name)))
+            for name in sort!(collect(keys(gvs)))]
 end

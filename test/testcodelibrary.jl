@@ -140,3 +140,60 @@ end
         @test all(r -> occursin(r.name, syms), lib.slots)
     end
 end
+
+# A call policy (`call_policy`): calls that ask the system answered for the target; methods that
+# read the build machine's system or are defined differently on each left to the loading process,
+# neither inlined, folded nor compiled into the library
+cl_os() = Sys.iswindows() ? 1 : 2
+cl_drive(p::String) = splitdrive(p)[1]
+
+@testset "Code libraries: a call policy" begin
+    mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
+    mis = [mi(cl_os, ()), mi(cl_drive, (String,))]
+    named(lib, name) = any(f -> f.mi.def isa Method && f.mi.def.name === name, lib.functions)
+    spec1(ir, prefix) = (ds = split(ir, "define"); ds[findfirst(d -> occursin(prefix * "spec_1", d), ds)])
+    # without one: the build machine's answer is folded in, and `splitdrive` compiled in
+    ir = Ref("")
+    lib = compile_code_library(mis; prefix = "clfold_", finish_module = mod -> (ir[] = string(mod)))
+    @test lib.functions[1].ci.rettype === Int && lib.functions[1].ci.rettype_const == (Sys.iswindows() ? 1 : 2)
+    @test named(lib, :splitdrive)
+    @test !occursin("apply_generic", spec1(ir[], "clfold_"))
+    # dynamic: real calls, which the loading process dispatches to its own methods
+    is_platform(m::Method) = (m.module === Base.Sys && m.name === :iswindows) || m.name === :splitdrive
+    platform(caller, m, sig, rt) = is_platform(m) ? :dynamic : nothing
+    lib = compile_code_library(mis; prefix = "cldyn_", finish_module = mod -> (ir[] = string(mod)), call_policy = platform)
+    os = lib.functions[1]
+    @test os.mi === mis[1] && os.ci.rettype === Int && !isdefined(os.ci, :rettype_const)
+    @test !named(lib, :splitdrive) && !named(lib, :iswindows)
+    @test count("apply_generic", ir[]) >= 2
+    @test !any(e -> e isa Core.CodeInstance && is_platform(Base.Compiler.get_ci_mi(e).def), os.ci.edges)
+    # a constant: the target's answer, folded in
+    other = !Sys.iswindows()
+    target(caller, m, sig, rt) = m === which(Sys.iswindows, ()) ? Some(other) : nothing
+    lib = compile_code_library(mis[1:1]; prefix = "clconst_", call_policy = target)
+    @test lib.functions[1].ci.rettype_const == (other ? 1 : 2)
+    @test !named(lib, :iswindows)
+    # dynamic, with the result type the policy vouches for (here the build machine's), and who
+    # relies on it
+    seen = []
+    typed(caller, m, sig, rt) = m.name === :splitdrive ? (push!(seen, (caller, sig)); Base.Compiler.widenconst(rt)) : nothing
+    lib = compile_code_library(mis[2:2]; prefix = "cltyped_", call_policy = typed)
+    @test lib.functions[1].ci.rettype === String && !named(lib, :splitdrive)
+    @test (mis[2], Tuple{typeof(splitdrive), String}) in seen
+end
+
+# The scheduler reads `next_task`, after `current_task` in the part of the thread state whose
+# place differs between systems: a slot, measured by the loader
+cl_wait() = (yield(); 1)
+
+@testset "Code libraries: the scheduler's thread state" begin
+    mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
+    CGlobalRef = StaticCompiler.GPUCompiler.CGlobalRef
+    lib = compile_code_library([mi(cl_wait, ())])
+    @test any(f -> f.mi.def isa Method && f.mi.def.name === :wait, lib.functions)
+    @test any(r -> r.target == CGlobalRef(:jl_current_task_offset), lib.slots)
+    off = StaticCompiler.current_task_offset()
+    @test off > StaticCompiler.gc_state_offset()
+    @test code_library_slot_word(CGlobalRef(:jl_current_task_offset)) == off
+    @test unsafe_load(Ptr{Ptr{Cvoid}}(ccall(:jl_get_ptls_states, Ptr{UInt8}, ()) + off)) == pointer_from_objref(current_task())
+end

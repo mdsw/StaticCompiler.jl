@@ -136,6 +136,7 @@ end
 
 # the loaded module at a path, or an error
 function resolve_module(@nospecialize fn)
+    fn = fn::Tuple{Vararg{Symbol}}
     root = nothing
     for m in Base.loaded_modules_array()
         nameof(m) === fn[1] && (root = m; break)

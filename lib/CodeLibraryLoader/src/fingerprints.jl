@@ -53,7 +53,13 @@ function binding_print(mod::Module, name::Symbol)
 end
 
 ser(@nospecialize x) = (io = IOBuffer(); serialize(io, fresh_vars(x)); take!(io))
-deser(b::Vector{UInt8}) = deserialize(IOBuffer(b))
+deser(b::Vector{UInt8}) = DESERIALIZE[](IOBuffer(b))
+# `deserialize`, called dynamically: Serialization's own code has calls on values of unknown type
+# (`read!(io, ::Vector)` of an array of any element type), so packages that add methods (LibGit2,
+# which Pkg loads, has a `cconvert` of a `Vector`) throw out the code of what it is inferred into.
+# Through this, that is only Serialization's, and not the loader's that calls it.
+# (a `Ref{Any}`: a constant function would be known to inference all the same)
+const DESERIALIZE = Ref{Any}(deserialize)
 
 # A method's signature can bind the type variable of a type's own definition: the `N` of
 # `Tuple{Type{HasShape{N}} where N}` is that of `HasShape{N} where N`. Serialization writes
@@ -82,7 +88,7 @@ function fresh_type(@nospecialize t)
         isdefined(t, :T) || return t
         return isdefined(t, :N) ? Vararg{fresh_type(t.T), t.N} : Vararg{fresh_type(t.T)}
     elseif t isa DataType || typeof(t) === typeof(Type{Int})
-        ps = try t.parameters catch; return t end
+        ps = try t.parameters::Core.SimpleVector catch; return t end
         any(p -> p isa Type && Base.has_free_typevars(p) || p isa UnionAll, ps) || return t
         new = Any[p isa Type ? fresh_type(p) : p for p in ps]
         typeof(t) === typeof(Type{Int}) && return Type{new[1]}

@@ -192,7 +192,7 @@ end
 
 # --- the check -------------------------------------------------------------------------------
 
-fn_data(f) = deser(f.blob)
+fn_data(f) = deser(f.blob)::FnData
 deser_or(b) = try deser(b) catch; nothing end
 needs_main(pkgs) = any(p -> p == ("", "Main"), pkgs)
 ready(pkgs) = all(package_loaded, pkgs)
@@ -219,7 +219,7 @@ end
 function node_result(lib::LoadedLibrary, d::Int, key::String, ref::Vector{UInt8})
     lib.deps[d] = "" # (while it's checked: a cycle back to it holds)
     mi, edges, deps, img = try
-        m, es, ds, im = deser(ref)
+        m, es, ds, im = deser(ref)::NodeRef
         name(lib, m)::Core.MethodInstance, es === nothing ? nothing : Any[name(lib, e) for e in es], ds::Vector{Int}, im::Bool
     catch err
         lib.deps[d] = nothing

@@ -16,17 +16,17 @@ end
 # root_task 24 bytes on, and the running task in another task too
 function current_task_offset()
     # (read word by word only up to the first candidate, to stay inside the thread state)
-    word(k) = unsafe_load(ccall(:jl_get_ptls_states, Ptr{UInt}, ()) + k)
+    word(k::Int) = unsafe_load(ccall(:jl_get_ptls_states, Ptr{UInt}, ()) + k)
     # (the main thread's root task is `Base.roottask`; on another thread, run this in its root task)
     cur = UInt(pointer_from_objref(current_task()))
     root = Threads.threadid() == 1 ? UInt(pointer_from_objref(Base.roottask)) : cur
-    k = findfirst(k -> word(k) == cur && word(k + 24) == root, 0:8:8192)
-    k === nothing && error("can't find current_task in the thread state")
-    k = 8(k - 1)
+    j = findfirst(k -> word(k) == cur && word(k + 24) == root, 0:8:8192)
+    j === nothing && error("can't find current_task in the thread state")
+    k = 8(j - 1)
     t = Task(() -> word(k) == UInt(pointer_from_objref(current_task())))
     t.sticky = true # on this thread
     schedule(t)
-    fetch(t) || error("can't find current_task in the thread state (not the running task at $k)")
+    fetch(t)::Bool || error("can't find current_task in the thread state (not the running task at $k)")
     return k
 end
 

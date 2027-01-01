@@ -29,7 +29,7 @@ const INDEX_FORMAT = 12
 
 Write a code library's index (a named tuple, see `index.jl`) to `path`.
 """
-write_index(path::AbstractString, index) = open(io -> serialize(io, index), path, "w")
+write_index(path::AbstractString, index) = open(io -> serialize(io, convert(Index, index)), path, "w")
 
 # the index's type, for this format: the loader's code is then inferred, and precompiled, in full
 const FnEntry = @NamedTuple{label::String, kind::Symbol, invoke::String, spec::String, deps::Vector{Int},
@@ -40,6 +40,15 @@ const Index = @NamedTuple{format::Int, julia::String, triple::String,
                           deps::Vector{Tuple{Symbol,String,String,Vector{UInt8}}}, fns::Vector{FnEntry},
                           names::Vector{Tuple{Vector{Tuple{String,String}},Vector{UInt8}}},
                           name_at::Vector{Tuple{Int32,Int32}}}
+# a function's `blob`, and the ref of a node of inlined code (`node!`)
+const FnData = @NamedTuple{mi::Int32, rettype::Int32, exctype::Int32, effects::UInt32,
+                           edges::Vector{Int32}, returns::Vector{Tuple{Int32,Int32}}}
+const NodeRef = Union{Tuple{Int32,Nothing,Vector{Int},Bool}, Tuple{Int32,Vector{Int32},Vector{Int},Bool}}
+
+# What is read back is asserted to be of these types, not converted, and anything else is looked
+# at by a dynamic call: code inferred on a value of unknown type relies on the methods that match
+# it when the loader is precompiled, so the methods packages add (`convert`, `iterate`, ...) would
+# throw the loader's precompiled code out when it loads after them, as it does.
 
 """
     read_index(path)
@@ -47,9 +56,10 @@ const Index = @NamedTuple{format::Int, julia::String, triple::String,
 Read a code library's index, refusing one of another format or for another Julia version.
 """
 function read_index(path::AbstractString)
-    idx = open(deserialize, path)
-    get(idx, :format, 0) == INDEX_FORMAT ||
-        error("$path: index format $(get(idx, :format, "?")), this loader reads $INDEX_FORMAT")
+    idx = open(io -> DESERIALIZE[](io), path)
+    (idx isa Index && idx.format == INDEX_FORMAT) ||
+        error(path, ": index format ", Base.invokelatest(index_format, idx), ", this loader reads ", INDEX_FORMAT)
     idx.julia == string(VERSION) || error("$path: code compiled by Julia $(idx.julia), this is $VERSION")
-    return convert(Index, idx)
+    return idx
 end
+index_format(@nospecialize idx) = idx isa NamedTuple && haskey(idx, :format) ? string(idx.format) : "?"

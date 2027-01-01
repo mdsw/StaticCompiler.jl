@@ -30,12 +30,86 @@ function enc(@nospecialize o)
     isdefined(T, :instance) && T.instance === o && return (:I, T)
     b = find_binding(o)
     b === nothing || return (:G, b...)
+    # a regular expression (a literal's object) is made again from its pattern: it holds the
+    # PCRE code compiled in the building process
+    o isa Regex && return (:RX, o.pattern, o.compile_options, o.match_options)
+    # a copy of anything else that holds an address (other than null) would point into the
+    # building process: it can't be made here, and the code that uses it isn't bound
+    o isa Ptr && o != C_NULL && return (:NC, string(T))
+    o isa Ptr || !has_pointers(T) || return (:NC, string(T))
     isbits(o) && return (:V, o)
     push!(COPIES, o)
     return (:V, o) # a copy: identity is lost
 end
 
 const COPIES = Any[]
+
+# --- the library's table of names ------------------------------------------------------------
+# Every name the index's records use (a method instance, a type, a method, a binding...) is
+# written once, in a table; a record holds its number. The table is in groups, one per set of
+# packages its names need, each serialized on its own: a group is read only once its packages
+# are loaded (reading a type of a package that isn't loaded fails).
+
+"""
+    NameTable()
+
+The names of a library being built: `intern!(table, encoded)` gives a name's number.
+"""
+mutable struct NameTable
+    items::Vector{Any}
+    ix::Dict{Any,Int32}
+    packages::Vector{Vector{Tuple{String,String}}}
+end
+NameTable() = NameTable(Any[], Dict{Any,Int32}(), Vector{Tuple{String,String}}[])
+
+function intern!(T::NameTable, @nospecialize(e))
+    return get!(T.ix, e) do
+        push!(T.items, e)
+        push!(T.packages, sort!(collect(packages_of_name(e))))
+        Int32(length(T.items))
+    end
+end
+# an object a record names: an edge's, a result type
+intern_object!(T::NameTable, @nospecialize(x)) = intern!(T, x isa Int ? (:V, x) : enc(x))
+
+# the table as the index holds it: its groups (packages, serialized names) and, per name, its
+# group and place there
+function name_groups(T::NameTable)
+    gix = Dict{Vector{Tuple{String,String}},Int}()
+    members = Vector{Int}[]
+    at = Vector{Tuple{Int32,Int32}}(undef, length(T.items))
+    for (i, p) in enumerate(T.packages)
+        g = get!(gix, p) do
+            push!(members, Int[]); length(members)
+        end
+        push!(members[g], i)
+        at[i] = (Int32(g), Int32(length(members[g])))
+    end
+    pk = Vector{Vector{Tuple{String,String}}}(undef, length(members))
+    for (p, g) in gix
+        pk[g] = p
+    end
+    groups = [(pk[g], ser(Any[T.items[i] for i in members[g]])) for g in eachindex(members)]
+    return groups, at
+end
+
+# thrown for a name whose packages aren't loaded yet
+struct NamePending <: Exception end
+
+# whether a value of type `T` may hold an address: a `Ptr` field, in it or a field's type
+const POINTERS = IdDict{Any,Bool}()
+function has_pointers(@nospecialize T)
+    T isa DataType && isconcretetype(T) || return T isa DataType && T <: Ptr
+    # (Serialization makes arrays, their memory and strings again here: their addresses are new)
+    (T <: Array || T <: GenericMemory || T <: GenericMemoryRef || T <: String) && return false
+    # (and writes types, modules and the like by name: here they are this process's own)
+    (T <: Type || T <: Core.TypeName || T <: Module || T <: Symbol || T === TypeVar ||
+     T <: Core.TypeofVararg || T <: Method || T <: Core.MethodInstance || T <: Core.MethodTable) && return false
+    return get!(POINTERS, T) do
+        POINTERS[T] = false # (a type that holds itself)
+        T <: Ptr || any(has_pointers, fieldtypes(T))
+    end
+end
 
 # a const global holding exactly this object, in a loaded module
 function find_binding(@nospecialize o)
@@ -67,6 +141,7 @@ function resolve_module(@nospecialize fn)
         nameof(m) === fn[1] && (root = m; break)
     end
     root === nothing && fn[1] === :Main && (root = Main)
+    root === nothing && fn[1] === nameof(Base.Compiler) && (root = Base.Compiler)
     root === nothing && error("module not loaded: $(join(fn, '.'))")
     for n in fn[2:end]
         root = getglobal(root, n)
@@ -107,6 +182,8 @@ function dec(@nospecialize e)
     k === :MT && return getglobal(resolve_module(e[2]), e[3])
     k === :X && return ImageCode(dec(e[2])::Core.MethodInstance, dec(e[3]))
     k === :TN && return Base.unwrap_unionall(e[2]).name
+    k === :RX && return Regex(e[2], e[3], e[4])
+    k === :NC && error("a copy of a $(e[2]), which holds addresses of the process that built the library")
     k === :VA && return e[2] === nothing ? Vararg : e[3] === nothing ? Vararg{e[2]} : Vararg{e[2], e[3]}
     error("unknown name kind $k")
 end
@@ -116,7 +193,9 @@ end
 # package that isn't loaded fails (or would load it). The build lists them per slot and function
 # as (uuid or "", name).
 
-const ALWAYS = (Base.PkgId(Core), Base.PkgId(Base))
+# (Julia 1.14's `Base.Compiler` is in the system image, always, but is named as the Compiler
+# package, which isn't loaded unless a program loads its own copy)
+const ALWAYS = (Base.PkgId(Core), Base.PkgId(Base), Base.PkgId(Base.Compiler))
 
 pkg_key(m::Module) = (id = Base.PkgId(Base.moduleroot(m)); (id.uuid === nothing ? "" : string(id.uuid), id.name))
 
@@ -128,8 +207,13 @@ the modules that define its types and their parameters, recursively. `Core` and 
 listed.
 """
 function packages_of(@nospecialize(x), out = Set{Tuple{String,String}}(), seen = IdSet{Any}())
-    if x isa Tuple || x isa Core.SimpleVector || x isa AbstractVector{Any}
+    if x isa Tuple || x isa Core.SimpleVector
         foreach(y -> packages_of(y, out, seen), x)
+        return out
+    elseif x isa AbstractVector{Any} # (a Vector{Any}'s or Memory{Any}'s unassigned places skipped)
+        for i in eachindex(x)
+            isassigned(x, i) && packages_of(x[i], out, seen)
+        end
         return out
     end
     (x isa Symbol || x isa String || x isa Number || x isa Char || x === nothing) && return out
@@ -160,8 +244,22 @@ function packages_of(@nospecialize(x), out = Set{Tuple{String,String}}(), seen =
         add(x.globalref.mod)
     elseif x isa Core.MethodTable
         add(x.module)
+    elseif x isa Type && !(x isa Core.TypeofBottom) && hasfield(typeof(x), :T)
+        # Julia 1.14's kinds of type made from another, `T`: `Type{T}` (a TypeEq), the type of
+        # an argument that is `T` itself (a TypeEgal)
+        packages_of(getfield(x, :T), out, seen)
+    elseif x isa Core.TypeofVararg
+        isdefined(x, :T) && packages_of(x.T, out, seen)
     elseif !(x isa Type)
-        packages_of(typeof(x), out, seen)
+        # an object copied whole: its type, and what its fields hold (a `Vector{Any}`, a
+        # `Dict{Any,Any}`: their elements)
+        T = typeof(x)
+        packages_of(T, out, seen)
+        if !(x isa GenericMemory) && !isbitstype(T)
+            for i in 1:nfields(x)
+                isdefined(x, i) && packages_of(getfield(x, i), out, seen)
+            end
+        end
     end
     return out
 end
@@ -190,5 +288,6 @@ end
 function package_loaded((uuid, name)::Tuple{String,String})
     name == "Main" && uuid == "" && return true
     id = Base.PkgId(uuid == "" ? nothing : Base.UUID(uuid), name)
-    return Base.root_module_exists(id)
+    # (a library built before `Base.Compiler` was counted as always there lists it)
+    return id in ALWAYS || Base.root_module_exists(id)
 end

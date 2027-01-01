@@ -10,16 +10,19 @@
 #            the target is `(:C, symbol, offset)` for a word at a C global of the runtime, or
 #            `(:X, mi, rettype)` for the entry point of this process's own code for `mi`
 #            (`ImageCode`: code the library calls instead of carrying)
-#   deps     per dependency, once per library: (kind, key, fingerprint, ref) (`dep_closure`)
+#   deps     per dependency, once per library: (kind, key, fingerprint, ref) -- methods, globals
+#            and the callees whose code functions relied on, a graph (`DepGraph`)
 #   fns      per function: (; label, kind, invoke, spec, deps, calls, slots, packages, blob)
 #            kind :specsig, :japi1 or :none; invoke and spec the exported names of its
 #            entry points; deps, calls (library functions it calls) and slots as indices;
 #            packages it needs; blob the serialized (; mi, rettype, exctype, effects, edges,
-#            returns), returns the result types its code relies on for calls it left to dynamic
-#            dispatch
+#            returns), as numbers of names, returns the result types its code relies on for calls
+#            it left to dynamic dispatch
+#   names    the table of names, in groups: (packages they need, serialized names) (`NameTable`)
+#   name_at  per name: its group and place there
 
 "The format of the index that this version of the loader reads and the build writes."
-const INDEX_FORMAT = 4
+const INDEX_FORMAT = 12
 
 """
     write_index(path, index)
@@ -34,7 +37,9 @@ const FnEntry = @NamedTuple{label::String, kind::Symbol, invoke::String, spec::S
                             blob::Vector{UInt8}}
 const Index = @NamedTuple{format::Int, julia::String, triple::String,
                           slots::Vector{Tuple{String,Vector{UInt8},Vector{Tuple{String,String}}}},
-                          deps::Vector{Tuple{Symbol,String,String,Vector{UInt8}}}, fns::Vector{FnEntry}}
+                          deps::Vector{Tuple{Symbol,String,String,Vector{UInt8}}}, fns::Vector{FnEntry},
+                          names::Vector{Tuple{Vector{Tuple{String,String}},Vector{UInt8}}},
+                          name_at::Vector{Tuple{Int32,Int32}}}
 
 """
     read_index(path)

@@ -17,7 +17,9 @@ end
 struct CodeLibraryParams <: GPUCompiler.AbstractCompilerParams
     call_policy::Any # `nothing` or `compile_code_library`'s `call_policy`
     entries::Vector{Core.MethodInstance} # every method instance asked for, compiled in one job
+    each::Bool # one function a job (`compile_code_library_each`): no callees in the module
 end
+CodeLibraryParams(call_policy, entries) = CodeLibraryParams(call_policy, entries, false)
 module CodeLibraryRuntime end # (the code uses the Julia runtime, so there is no runtime library to link)
 
 GPUCompiler.llvm_triple(t::CodeLibraryTarget) = t.triple
@@ -30,6 +32,7 @@ GPUCompiler.runtime_module(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = CodeL
 GPUCompiler.relocation_lowering(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = :patch
 GPUCompiler.call_policy(job::GPUCompiler.CompilerJob{CodeLibraryTarget}) = job.config.params.call_policy
 GPUCompiler.entry_sources(job::GPUCompiler.CompilerJob{CodeLibraryTarget}) = job.config.params.entries
+GPUCompiler.emit_callees(job::GPUCompiler.CompilerJob{CodeLibraryTarget}) = !job.config.params.each
 # every function Julia emits for the job is a code instance of the library, not only the entries
 GPUCompiler.keep_compiled(::GPUCompiler.CompilerJob{CodeLibraryTarget}) = true
 # Julia's own methods and nothing else: no overlay tables, not even GPUCompiler's empty one, so
@@ -74,7 +77,7 @@ writes both into the index, for the loading process's check.
 """
 struct CodeLibrary
     triple::String
-    object::Vector{UInt8}
+    object::Union{Vector{UInt8},Vector{Vector{UInt8}}} # one object, or one a function (`compile_code_library_each`)
     functions::Vector{CodeLibraryFunction}
     slots::Vector{GPUCompiler.Relocation}
     uses::Dict{String,Set{String}}
@@ -193,6 +196,18 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         problems = adapt_to_system!(mod, system_of(Sys.MACHINE), system_of(m.triple))
         isempty(problems) || error("Can't make a code library for $(m.triple):\n  " * join(problems, "\n  "))
         windows && dll_entry!(mod)
+        # the builtins the code generator calls (`__truncsfhf2`, for `Float16`): a Windows Julia
+        # exports none of them by these names, which its JIT maps to its own; elsewhere the
+        # loading process has them
+        windows && add_builtins!(mod, m.triple)
+        # the runtime's data that the code still reads directly (`jl_world_counter`, which
+        # changes as Julia runs): on Windows, data of another DLL is reached through its
+        # import table
+        if windows
+            for gv in LLVM.globals(mod)
+                LLVM.isdeclaration(gv) && LLVM.dllstorage!(gv, LLVM.API.LLVMDLLImportStorageClass)
+            end
+        end
         finish_module(mod)
         uses = referrers(mod)
         LLVM.verify(mod)

@@ -34,6 +34,7 @@ include("codelibrary_pools.jl")
 include(joinpath(@__DIR__, "..", "lib", "CodeLibraryLoader", "src", "CodeLibraryLoader.jl"))
 include("codelibrary_image.jl")
 include("codelibrary_save.jl")
+include("codelibrary_each.jl")
 
 # Convert entry into a consistently-typed Vector{Tuple}
 entry_list(@nospecialize(f), @nospecialize(tt)) = Tuple[(f, tt)]

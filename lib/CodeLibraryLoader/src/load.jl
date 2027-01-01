@@ -51,6 +51,48 @@ mutable struct LoadedLibrary
     lock::ReentrantLock
     on_load::Bool                   # `bind_on_load!` registered
     times::Dict{Symbol,Float64}     # ms
+    groups::Vector{Any}             # per group of the table of names: its names, once read
+    names::Vector{Any}              # per name: its object, once resolved (`NONAME`: not yet)
+end
+
+const NONAME = Ref(:noname) # (a name not resolved yet)
+
+# Each function the library's others call has a flag (see the build's `library_thunk!`): 0,
+# they call its library code; 1, they call it through Julia. All are set at load, and cleared
+# as each function is bound: a function is bound without waiting for the ones it calls, and
+# a skipped one is called through Julia for good.
+const SKIP_FLAG_PREFIX = "jlskip_"
+function set_flag!(lib::LoadedLibrary, i::Int, v::UInt8)
+    f = lib.index.fns[i]
+    isempty(f.spec) && return
+    t = symbol_table(lib.handle)
+    name = SKIP_FLAG_PREFIX * f.spec
+    p = t === nothing ? dlsym(lib.handle, name; throw_error = false) : get(t, name, nothing)
+    p === nothing || p == C_NULL || unsafe_store!(Ptr{UInt8}(p), v) # (none: nothing calls it)
+    return
+end
+function skip!(lib::LoadedLibrary, i::Int, why::AbstractString)
+    lib.functions[i] = SKIPPED
+    lib.why[i] = why
+    set_flag!(lib, i, 0x01)
+    return
+end
+
+# a name of the index's table (see `NameTable`), resolved here; `NamePending` if the packages it
+# needs aren't all loaded yet
+function name(lib::LoadedLibrary, i::Integer)
+    v = lib.names[i]
+    v === NONAME || return v
+    g, p = lib.index.name_at[i]
+    grp = lib.groups[g]
+    if grp === nothing
+        pk, bytes = lib.index.names[g]
+        all(package_loaded, pk) || throw(NamePending())
+        grp = lib.groups[g] = deser(bytes)::Vector{Any}
+    end
+    v = dec(grp[p])
+    lib.names[i] = v
+    return v
 end
 
 const LIBRARIES = Dict{String,LoadedLibrary}()
@@ -94,7 +136,11 @@ function load(library::AbstractString; index::AbstractString = splitext(library)
                             fill(PENDING, n), Dict{Int,String}(), Dict{Int,String}(), falses(n),
                             Union{Nothing,String}[nothing for _ in idx.deps],
                             IdDict{Core.MethodInstance,Ptr{Cvoid}}(), Any[], cache, log,
-                            ReentrantLock(), false, Dict{Symbol,Float64}())
+                            ReentrantLock(), false, Dict{Symbol,Float64}(),
+                            Any[nothing for _ in idx.names], Any[NONAME for _ in idx.name_at])
+        t1 = time_ns()
+        for i in 1:n; set_flag!(lib, i, 0x01); end
+        lib.times[:flags] = ms_since(t1)
         read_cache!(lib)
         lib.times[:load] = ms_since(t0)
         LIBRARIES[key] = lib
@@ -114,8 +160,7 @@ function read_cache!(lib::LoadedLibrary)
         if p[1] == "ok"
             lib.checked[k] = true
         elseif p[1] == "skip"
-            lib.functions[k] = SKIPPED
-            lib.why[k] = p[3]
+            skip!(lib, k, p[3])
         elseif p[1] == "slot"
             lib.slots[k] = UNRESOLVED
             lib.slot_why[k] = p[3]
@@ -158,6 +203,7 @@ function dep_result(lib::LoadedLibrary, d::Int)
     r = lib.deps[d]
     r === nothing || return r
     kind, key, fp, ref = lib.index.deps[d]
+    kind === :D && return node_result(lib, d, key, ref)
     now = dep_now(kind, key, ref)
     if now != fp && startswith(key, "Main") && startswith(now, "no such")
         return :pending
@@ -167,13 +213,71 @@ function dep_result(lib::LoadedLibrary, d::Int)
     return r
 end
 
+# a callee's node (see `DepGraph`): "" if the code relied on here still holds -- this process has
+# valid code for its method instance (Julia checks that, and all it relies on), or its own calls
+# still dispatch as they did and its dependencies hold; :pending if it names a package not loaded
+function node_result(lib::LoadedLibrary, d::Int, key::String, ref::Vector{UInt8})
+    lib.deps[d] = "" # (while it's checked: a cycle back to it holds)
+    mi, edges, deps, img = try
+        m, es, ds, im = deser(ref)
+        name(lib, m)::Core.MethodInstance, es === nothing ? nothing : Any[name(lib, e) for e in es], ds::Vector{Int}, im::Bool
+    catch err
+        lib.deps[d] = nothing
+        err isa NamePending && return :pending
+        msg = sprint(showerror, err)
+        (occursin("not loaded", msg) || err isa KeyError) && return :pending
+        return lib.deps[d] = string("inlined code: names that don't resolve here: ", first(msg, 200))
+    end
+    native_ci(mi) === nothing || return ""
+    # (the label only for a message: printing a type is slow, as it looks for aliases)
+    edges === nothing && return lib.deps[d] = string("inlined ", mi.specTypes, ": no code here to check it against")
+    p = dispatch_problems(edges)
+    if !isempty(p)
+        return lib.deps[d] = string("inlined ", mi.specTypes, ": ", p[1], length(p) > 1 ? " (and $(length(p) - 1) more)" : "")
+    end
+    for c in deps
+        r = dep_result(lib, c)
+        r === :pending && (lib.deps[d] = nothing; return :pending)
+        isempty(r) || return lib.deps[d] = string("inlined ", mi.specTypes, ", relies on ", r)
+    end
+    return ""
+end
+
+# The address of `name` in the library: through its table of names (`jl_symbol_table`, pairs
+# of a name and an address, ending in a null name), where it has one -- a Windows library of
+# more names than a DLL can export -- or as the library exports it.
+const SYMBOL_TABLES = Dict{Ptr{Cvoid},Union{Nothing,Dict{String,Ptr{Cvoid}}}}()
+function symbol_table(h::Ptr{Cvoid})
+    get!(SYMBOL_TABLES, h) do
+        t = dlsym(h, "jl_symbol_table"; throw_error = false)
+        t === nothing && return nothing
+        d = Dict{String,Ptr{Cvoid}}()
+        p = Ptr{Ptr{Cvoid}}(t)
+        while (n = unsafe_load(p)) != C_NULL
+            d[unsafe_string(Ptr{UInt8}(n))] = unsafe_load(p, 2)
+            p += 2 * sizeof(Ptr{Cvoid})
+        end
+        d
+    end
+end
+function libsym(lib, name::AbstractString)
+    t = symbol_table(lib.handle)
+    return t === nothing ? dlsym(lib.handle, name) : t[name]
+end
+
+# whether Julia can run a method instance the library's code invokes: a generated function's
+# generator runs only for types it can be run for (Julia's own code calls such a function
+# through dispatch instead)
+invokable(mi::Core.MethodInstance) =
+    !(mi.def isa Method && isdefined(mi.def, :generator)) || Base.may_invoke_generator(mi)
+
 # fill the slots whose packages are loaded
 function fill_slots!(lib::LoadedLibrary)
     for (k, (name, b, pkgs)) in enumerate(lib.index.slots)
         lib.slots[k] == UNFILLED || continue
         e = deser_or(b)
         if e isa Tuple && e[1] === :C
-            unsafe_store!(Ptr{UInt}(dlsym(lib.handle, name)), slot_word(e[2], e[3]))
+            unsafe_store!(Ptr{UInt}(libsym(lib, name)), slot_word(e[2], e[3]))
             lib.slots[k] = FILLED
             continue
         end
@@ -197,13 +301,19 @@ function fill_slots!(lib::LoadedLibrary)
                 continue
             end
             push!(lib.roots, ci)
-            unsafe_store!(Ptr{Ptr{Cvoid}}(dlsym(lib.handle, name)), ci.specptr)
+            unsafe_store!(Ptr{Ptr{Cvoid}}(libsym(lib, name)), ci.specptr)
             lib.slots[k] = FILLED
+            continue
+        end
+        if something(o) isa Core.MethodInstance && !invokable(something(o)::Core.MethodInstance)
+            lib.slots[k] = UNRESOLVED
+            lib.slot_why[k] = first(string("invokes a generated function at types it can't be generated for: ",
+                                           (something(o)::Core.MethodInstance).specTypes), 200)
             continue
         end
         box = Any[something(o)]
         push!(lib.roots, box)
-        unsafe_store!(Ptr{Ptr{Cvoid}}(dlsym(lib.handle, name)), unsafe_load(Ptr{Ptr{Cvoid}}(pointer(box))))
+        unsafe_store!(Ptr{Ptr{Cvoid}}(libsym(lib, name)), unsafe_load(Ptr{Ptr{Cvoid}}(pointer(box))))
         lib.slots[k] = FILLED
     end
 end
@@ -228,11 +338,12 @@ function check_function(lib::LoadedLibrary, i::Int)
     end
     try
         d = fn_data(f)
-        dec(d.mi)
-        dp = dispatch_problems(Any[dec(e) for e in d.edges])
-        append!(dp, return_problems(d.returns))
+        name(lib, d.mi)
+        dp = dispatch_problems(Any[name(lib, e) for e in d.edges])
+        append!(dp, return_problems(Tuple{Any,Any}[(name(lib, s), name(lib, t)) for (s, t) in d.returns]))
         isempty(dp) || return dp[1] * (length(dp) > 1 ? " (and $(length(dp) - 1) more)" : "")
     catch err
+        err isa NamePending && return :pending
         needs_main(f.packages) && return :pending
         return "names that don't resolve here: " * first(sprint(showerror, err), 200)
     end
@@ -345,8 +456,7 @@ function bind!(lib::LoadedLibrary)
                 if r === :ok
                     lib.checked[i] = true
                 else
-                    lib.functions[i] = SKIPPED
-                    lib.why[i] = r
+                    skip!(lib, i, r)
                 end
                 changed = true
             end
@@ -354,25 +464,7 @@ function bind!(lib::LoadedLibrary)
                 push!(candidates, i)
             end
         end
-        # a function that calls a skipped one is skipped; one that calls a pending one waits
-        again = true
-        while again
-            again = false
-            for i in collect(candidates)
-                for c in idx.fns[i].calls
-                    if lib.functions[c] == SKIPPED
-                        lib.functions[i] = SKIPPED
-                        lib.why[i] = "calls " * idx.fns[c].label
-                        lib.checked[i] = false
-                        delete!(candidates, i); again = changed = true
-                        break
-                    elseif lib.functions[c] == PENDING && !(c in candidates)
-                        delete!(candidates, i); again = true
-                        break
-                    end
-                end
-            end
-        end
+        # (a function that calls one not bound yet calls it through Julia till it is: `set_flag!`)
         t2 = time_ns()
         bind_functions!(lib, sort!(collect(candidates)))
         t3 = time_ns()
@@ -395,13 +487,13 @@ function bind_functions!(lib::LoadedLibrary, fns::Vector{Int})
     typeinf_world = unsafe_load(cglobal(:jl_typeinf_world, UInt))
     for i in fns
         f = lib.index.fns[i]
-        f.kind === :none && (lib.functions[i] = SKIPPED; lib.why[i] = "no entry point"; continue)
+        f.kind === :none && (skip!(lib, i, "no entry point"); continue)
         d = fn_data(f)
-        mi, edges = try
-            dec(d.mi)::Core.MethodInstance, Core.svec(Any[dec(e) for e in d.edges]...)
+        mi, edges, rettype, exctype = try
+            name(lib, d.mi)::Core.MethodInstance, Core.svec(Any[name(lib, e) for e in d.edges]...),
+            name(lib, d.rettype), name(lib, d.exctype)
         catch err
-            lib.functions[i] = SKIPPED
-            lib.why[i] = "names that don't resolve here: " * first(sprint(showerror, err), 200)
+            skip!(lib, i, "names that don't resolve here: " * first(sprint(showerror, err), 200))
             continue
         end
         # code from another shared library (another code library, or a package image) is kept;
@@ -409,11 +501,12 @@ function bind_functions!(lib::LoadedLibrary, fns::Vector{Int})
         # callees need too, where the image's may call out to code that isn't compiled yet
         if isbound(mi) || code_origin(mi) isa String
             lib.functions[i] = PRESENT
+            set_flag!(lib, i, 0x00)
             continue
         end
-        spec = dlsym(lib.handle, f.spec)
-        invoke, flags = f.kind === :specsig ? (dlsym(lib.handle, f.invoke), 0b011) : (fptr_args, 0b010)
-        ci = Core.CodeInstance(mi, nothing, d.rettype, d.exctype, nothing, nothing, Int32(0),
+        spec = libsym(lib, f.spec)
+        invoke, flags = f.kind === :specsig ? (libsym(lib, f.invoke), 0b011) : (fptr_args, 0b010)
+        ci = Core.CodeInstance(mi, nothing, rettype, exctype, nothing, nothing, Int32(0),
                                world, typemax(UInt), d.effects, nothing, nothing, edges)
         p = Ptr{UInt8}(pointer_from_objref(ci))
         unsafe_store!(Ptr{Ptr{Cvoid}}(p + OFF_SPECPTR), spec)
@@ -422,6 +515,7 @@ function bind_functions!(lib::LoadedLibrary, fns::Vector{Int})
         ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)
         Base.invoke_in_world(typeinf_world, C.store_backedges, ci, edges)
         lib.functions[i] = BOUND
+        set_flag!(lib, i, 0x00)
         lib.bound[mi] = invoke
         @lock REGISTRY BOUND_BY[mi] = lib
     end

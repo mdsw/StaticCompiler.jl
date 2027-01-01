@@ -41,7 +41,8 @@ let path = tempname()
                slots = [("s", name(Base), Tuple{String,String}[]), ("t", name(Vector{Int}), Tuple{String,String}[])],
                deps = [(:M, "k", "f", UInt8[])],
                fns = [(; label = "", kind = :none, invoke = "", spec = "", deps = Int[], calls = Int[],
-                       slots = Int[], packages = Tuple{String,String}[], blob = UInt8[])])
+                       slots = Int[], packages = Tuple{String,String}[], blob = UInt8[])],
+               names = [(Tuple{String,String}[], ser(Any[enc(Base)]))], name_at = [(Int32(1), Int32(1))])
         write_index(path, convert(Index, idx))
         read_index(path)
         m = which(+, (Int, Int))

@@ -93,11 +93,27 @@ function save_code_library(dir::AbstractString, name::AbstractString, lib::CodeL
                            julia_libdir::Union{Nothing,AbstractString} = nothing)
     L = CodeLibraryLoader
     mkpath(dir)
-    object = joinpath(dir, name * ".o")
-    write(object, lib.object)
     output = joinpath(dir, name * "." * library_extension(lib.triple))
-    link_code_library(object, output, lib.triple; julia_libdir)
-    rm(object)
+    if lib.object isa Vector{UInt8}
+        object = joinpath(dir, name * ".o")
+        write(object, lib.object)
+        link_code_library(object, output, lib.triple; julia_libdir)
+        rm(object)
+    else
+        # an object a function: listed in a response file for the linker
+        odir = joinpath(dir, name * ".objects")
+        mkpath(odir)
+        rsp = joinpath(odir, "objects.rsp")
+        open(rsp, "w") do io
+            for (k, o) in enumerate(lib.object)
+                p = joinpath(odir, "$k.o")
+                write(p, o)
+                println(io, '"', replace(p, '\\' => '/'), '"')
+            end
+        end
+        link_code_library("@" * rsp, output, lib.triple; julia_libdir)
+        rm(odir; recursive = true)
+    end
 
     # the library functions each name of the module belongs to: the exported entry points are
     # theirs; an internal function or a slot belongs to every library function that reaches it
@@ -138,11 +154,11 @@ function save_code_library(dir::AbstractString, name::AbstractString, lib::CodeL
         end
     end
     mi_fn = IdDict{Core.MethodInstance,Int}(f.mi => i for (i, f) in enumerate(lib.functions))
-    deps = Tuple{Symbol,String,String,Vector{UInt8}}[]
-    dep_ix = Dict{Tuple{Symbol,String,String,Vector{UInt8}},Int}()
+    N = L.NameTable()
+    G = L.DepGraph(; stop = mi -> haskey(mi_fn, mi), names = N)
     fns = map(enumerate(lib.functions)) do (i, f)
-        d, mis, pkgs = L.dep_closure(f.ci)
-        ix = sort!([get!(() -> (push!(deps, x); length(deps)), dep_ix, x) for x in d])
+        d, mis, pkgs = L.direct_deps!(G, f.ci)
+        ix = sort!(collect(d))
         for mi in mis
             j = get(mi_fn, mi, 0)
             j in (0, i) || push!(fn_calls[i], j)
@@ -150,17 +166,21 @@ function save_code_library(dir::AbstractString, name::AbstractString, lib::CodeL
         # the result types its code relies on for calls left to the loading process, its own and
         # those of the code inlined into it
         returns = unique!(Any[r for mi in mis for r in get(lib.returns, mi, ())])
-        edges = Any[e isa Int || e isa Type ? (:V, e) : L.enc(e) for e in f.ci.edges]
+        edges = Int32[L.intern_object!(N, e) for e in f.ci.edges]
         L.packages_of(f.mi, pkgs)
-        foreach(e -> L.packages_of_name(e, pkgs), edges)
+        foreach(e -> union!(pkgs, N.packages[e]), edges)
         foreach(k -> union!(pkgs, slots[k][3]), fn_slots[i])
-        blob = L.ser((; mi = L.enc(f.mi), rettype = f.ci.rettype, exctype = f.ci.exctype,
-                        effects = f.ci.ipo_purity_bits, edges, returns))
+        returns = Tuple{Int32,Int32}[(L.intern!(N, (:V, s)), L.intern!(N, (:V, t))) for (s, t) in returns]
+        foreach(r -> (union!(pkgs, N.packages[r[1]]); union!(pkgs, N.packages[r[2]])), returns)
+        blob = L.ser((; mi = L.intern!(N, L.enc(f.mi)), rettype = L.intern!(N, (:V, f.ci.rettype)),
+                        exctype = L.intern!(N, (:V, f.ci.exctype)), effects = f.ci.ipo_purity_bits, edges, returns))
         (; label = string(f.mi.specTypes), f.kind, f.invoke, spec = f.specfunc, deps = ix,
            calls = Int[], slots = fn_slots[i], packages = collect(pkgs), blob)
     end
     fns = [(; f..., calls = sort!(collect(fn_calls[i]))) for (i, f) in enumerate(fns)]
+    groups, name_at = L.name_groups(N)
     L.write_index(joinpath(dir, name * ".index"),
-                  convert(L.Index, (; format = L.INDEX_FORMAT, julia = string(VERSION), lib.triple, slots, deps, fns)))
+                  convert(L.Index, (; format = L.INDEX_FORMAT, julia = string(VERSION), lib.triple, slots, deps = G.deps, fns,
+                                    names = groups, name_at)))
     return output
 end

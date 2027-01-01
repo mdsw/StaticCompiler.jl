@@ -53,7 +53,9 @@ let path = tempname()
         mi = Base.specializations(m) isa Core.MethodInstance ? Base.specializations(m) :
              first(x for x in Base.specializations(m) if x isa Core.MethodInstance)
         for x in (Base, Base.Iterators, Vector{Int}, :s, "s", 1, nothing, m, mi, Base.stdout, Vararg{Int},
-                  Int.name, getfield(Base, :+))
+                  Int.name, getfield(Base, :+), Union{Int,String}, Tuple{}, Tuple{Vararg{Int}}, Val{1.5},
+                  Vector, @NamedTuple{a::Int, b::Vector{UInt8}}, Dict{Symbol,Any}, Array{T,1} where T<:Real,
+                  Core.svec(Int, :x), 'c', Int32(1), (1, :a, "b"), Pair{String,Int}, typeof(Union{}))
             dec(deser(name(x)))
         end
     catch

@@ -24,6 +24,7 @@ export bind!, bind_on_load!, isbound
 
 include("image.jl")
 include("names.jl")
+include("codec.jl")
 include("fingerprints.jl")
 include("index.jl")
 include("thread_state.jl")

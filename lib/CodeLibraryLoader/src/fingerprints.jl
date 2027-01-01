@@ -52,15 +52,6 @@ function binding_print(mod::Module, name::Symbol)
     return value_print(getglobal(mod, name))
 end
 
-ser(@nospecialize x) = (io = IOBuffer(); serialize(io, fresh_vars(x)); take!(io))
-deser(b::Vector{UInt8}) = DESERIALIZE[](IOBuffer(b))
-# `deserialize`, called dynamically: Serialization's own code has calls on values of unknown type
-# (`read!(io, ::Vector)` of an array of any element type), so packages that add methods (LibGit2,
-# which Pkg loads, has a `cconvert` of a `Vector`) throw out the code of what it is inferred into.
-# Through this, that is only Serialization's, and not the loader's that calls it.
-# (a `Ref{Any}`: a constant function would be known to inference all the same)
-const DESERIALIZE = Ref{Any}(deserialize)
-
 # A method's signature can bind the type variable of a type's own definition: the `N` of
 # `Tuple{Type{HasShape{N}} where N}` is that of `HasShape{N} where N`. Serialization writes
 # `HasShape{N}` with that variable as the definition's, and reads it back as the definition's

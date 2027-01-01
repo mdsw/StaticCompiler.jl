@@ -1,12 +1,12 @@
 # Names that travel: a Julia object that compiled code refers to, encoded as a structural name
-# by the build, and resolved again by the loading process. Types go through Serialization,
-# which writes them by module path and name.
+# by the build, and resolved again by the loading process. Types are written by module path and
+# name (`codec.jl`), as Serialization writes them.
 
 """
     enc(x) -> Tuple
 
 The name of the object `x` that travels with a code library (the build side): a module by its
-path, a type as itself (Serialization writes it by name), a method instance by its method and
+path, a type as itself (written by name), a method instance by its method and
 types, a method by its signature, a binding or method table by its module and name, a singleton
 by its type, an object a constant global holds by that global, a bits value as itself. Anything
 else is copied, losing its identity (counted in `COPIES`).

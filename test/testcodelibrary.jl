@@ -346,3 +346,72 @@ end
         filter!(p -> p != dir && p != loader, LOAD_PATH)
     end
 end
+
+# Julia 1.14's optimizer gives `Core._task` (a task's entry) the code instance it inferred for
+# the task's function: the library's slot must hold what the builtin takes there
+@testset "Code libraries: a task's entry" begin
+    dir = mktempdir()
+    loader = joinpath(pkgdir(StaticCompiler), "lib")
+    mkpath(joinpath(dir, "CLTask", "src"))
+    write(joinpath(dir, "CLTask", "src", "CLTask.jl"), """
+        module CLTask
+        spawned(n::Int) = fetch(@async n + 1)
+        threaded(n::Int) = fetch(Threads.@spawn n * 2)
+        both(n::Int) = spawned(n) + threaded(n)
+        # the closure both a task's entry and called (`jl_invoke`): as DataFrames' `@spawn_or_run`
+        function either(threads::Bool, n::Int)
+            thunk = @noinline () -> n + 1
+            if threads
+                t = Task(thunk); t.sticky = false; schedule(t); fetch(t)
+            else
+                thunk()
+            end
+        end
+        # two closures of no arguments: both entries are `Tuple{}`, one slot
+        function either2(threads::Bool, n::Int)
+            a = @noinline () -> n + 1
+            b = @noinline () -> n + 2
+            if threads
+                t = Task(a); schedule(t); u = Task(b); schedule(u); fetch(t) + fetch(u)
+            else
+                a() + b()
+            end
+        end
+        end
+        """)
+    sep = Sys.iswindows() ? ';' : ':'
+    pushfirst!(LOAD_PATH, dir, loader)
+    try
+        @eval using CLTask
+        mi(f, tt) = StaticCompiler.GPUCompiler.methodinstance(typeof(f), Base.to_tuple_type(tt))
+        mis = [mi(CLTask.spawned, (Int,)), mi(CLTask.threaded, (Int,)), mi(CLTask.both, (Int,)), mi(CLTask.either, (Bool, Int)), mi(CLTask.either2, (Bool, Int))]
+        for (kind, lib) in (("one", compile_code_library(mis; prefix = "cltask1_")),
+                            ("each", StaticCompiler.compile_code_library_each(mis; prefix = "cltask2_")))
+            out = joinpath(dir, "out-" * kind)
+            path = save_code_library(out, "CLTask", lib)
+            script = """
+                using CLTask
+                using CodeLibraryLoader: CodeLibraryLoader as L
+                l = L.load($(repr(path)))
+                L.bind!(l)
+                println("bound=", L.isbound(Base.method_instance(CLTask.both, (Int,))))
+                println("spawned=", CLTask.spawned(Base.inferencebarrier(41)))
+                println("threaded=", CLTask.threaded(Base.inferencebarrier(21)))
+                println("both=", CLTask.both(Base.inferencebarrier(1)))
+                println("either=", CLTask.either(Base.inferencebarrier(true), 1), CLTask.either(Base.inferencebarrier(false), 2))
+                println("either2=", CLTask.either2(Base.inferencebarrier(true), 1), " ", CLTask.either2(Base.inferencebarrier(false), 1))
+                """
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                         "JULIA_LOAD_PATH" => join([dir, loader, "@stdlib"], sep))
+            res = Dict(split(l, '='; limit = 2) for l in eachline(cmd) if occursin('=', l))
+            @test res["bound"] == "true"
+            @test res["spawned"] == "42"
+            @test res["threaded"] == "42"
+            @test res["both"] == "4"
+            @test res["either"] == "23"
+            @test res["either2"] == "5 5"
+        end
+    finally
+        filter!(p -> p != dir && p != loader, LOAD_PATH)
+    end
+end

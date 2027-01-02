@@ -148,6 +148,7 @@ function compile_code_library(mis::AbstractVector{Core.MethodInstance};
         job = GPUCompiler.CompilerJob(first(entries), config)
         mod, meta = GPUCompiler.compile(:llvm, job)
         relocs = meta.relocations
+        ci_values_as_types!(mod, relocs, Dict{String,Any}())
         image = Core.MethodInstance[]
         image_targets = Dict{String,CodeLibraryLoader.ImageCode}()
         # in the order asked for, then the callees (`compiled` is a dictionary)

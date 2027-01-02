@@ -118,6 +118,78 @@ function dispatch_uninvokable!(mod::LLVM.Module, relocs, values::Dict{String,Any
     return n
 end
 
+# A code instance the code uses as a value, not as the target of `jl_invoke`. Julia 1.14's
+# optimizer hands a task's entry (`Core._task(f, size, ci)`) and `Core.invoke(f, ci, args...)`
+# the code instance it inferred; a library's names carry a method instance (what `jl_invoke`
+# wants), and the loading process has no code instance of the build's. Both builtins take the
+# argument types instead, to the same effect: such a slot is given those. (A slot that is both
+# `jl_invoke`'s target and a value is split: a second slot for the value.)
+function ci_values_as_types!(mod::LLVM.Module, relocs, values::Dict{String,Any})
+    n, gone = 0, Set{String}()
+    for rec in copy(relocs.records) # (records are added as it goes)
+        rec.target isa GPUCompiler.JuliaValueRef || continue
+        ci = rec.target.value
+        ci isa Core.CodeInstance || continue
+        gv = get(LLVM.globals(mod), rec.name, nothing)
+        gv isa LLVM.GlobalVariable || continue
+        invoke_only, used_as_value = LLVM.LoadInst[], LLVM.LoadInst[]
+        for u in collect(LLVM.uses(gv))
+            l = LLVM.user(u)
+            l isa LLVM.LoadInst || continue
+            value = false
+            for lu in LLVM.uses(l)
+                x = LLVM.user(lu)
+                if x isa LLVM.StoreInst
+                    value |= LLVM.operands(x)[1] == l
+                elseif x isa LLVM.CallInst
+                    c = LLVM.called_operand(x)
+                    ops = collect(LLVM.arguments(x))
+                    invoked = c isa LLVM.Function && LLVM.name(c) in INVOKES && length(ops) == 4 &&
+                             ops[4] == l && !any(o -> o == l, ops[1:3])
+                    value |= !invoked
+                end
+            end
+            push!(value ? used_as_value : invoke_only, l)
+        end
+        isempty(used_as_value) && continue
+        mi = Base.Compiler.get_ci_mi(ci)
+        T = Base.tuple_type_tail(mi.specTypes)
+        # a slot of the module that holds these types already (the module's own, or one made
+        # here for another code instance): the loads go to it. (Two slots of one value would
+        # both be named for it, and the second renamed apart by LLVM: never filled.)
+        j = findfirst(r -> r.kind === GPUCompiler.SlotSite && r.name != rec.name &&
+                           r.target isa GPUCompiler.JuliaValueRef && r.target.value === T, relocs.records)
+        target = j === nothing ? nothing : get(LLVM.globals(mod), relocs.records[j].name, nothing)
+        if isempty(invoke_only) && target === nothing
+            i = findfirst(r -> r.name == rec.name && r.offset == rec.offset, relocs.records)
+            relocs.records[i] = GPUCompiler.Relocation(rec.kind, rec.name, rec.offset, GPUCompiler.JuliaValueRef(T))
+            values[rec.name] = T
+        else
+            if target === nothing
+                name = rec.name * "_argtypes"
+                target = LLVM.GlobalVariable(mod, LLVM.global_value_type(gv), name)
+                LLVM.linkage!(target, LLVM.linkage(gv)) # (a declaration, as the slot is until lowered)
+                GPUCompiler.add_relocation!(relocs, GPUCompiler.Relocation(GPUCompiler.SlotSite, name, 0,
+                                                                           GPUCompiler.JuliaValueRef(T)))
+                values[name] = T
+            end
+            for l in used_as_value
+                LLVM.API.LLVMSetOperand(l, 0, target)
+            end
+            if isempty(invoke_only) # nothing loads this slot now
+                if isempty(LLVM.uses(gv))
+                    LLVM.erase!(gv)
+                    push!(gone, rec.name)
+                end
+            end
+        end
+        n += 1
+    end
+    isempty(gone) || filter!(r -> !(r.name in gone), relocs.records)
+    foreach(g -> delete!(values, g), gone)
+    return n
+end
+
 # the code instance a `*_gfthunk` stub invokes: the one whose slot it (or the `tojlinvoke`
 # function it calls) loads
 function thunk_target(f::LLVM.Function, values::Dict{String,Any})
@@ -324,6 +396,7 @@ function compile_code_library_each(mis::AbstractVector{Core.MethodInstance};
             values = Dict{String,Any}(r.name => r.target.value for r in relocs.records
                                       if r.target isa GPUCompiler.JuliaValueRef)
             dispatch_uninvokable!(mod, relocs, values)
+            ci_values_as_types!(mod, relocs, values)
             # the callees, first; then the stubs that call them
             stubs = [(g, thunk_target(g, values)) for g in LLVM.functions(mod)
                      if endswith(LLVM.name(g), "_gfthunk") && !LLVM.isdeclaration(g)]

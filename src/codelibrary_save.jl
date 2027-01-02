@@ -172,9 +172,10 @@ function save_code_library(dir::AbstractString, name::AbstractString, lib::CodeL
         foreach(k -> union!(pkgs, slots[k][3]), fn_slots[i])
         returns = Tuple{Int32,Int32}[(L.intern!(N, (:V, s)), L.intern!(N, (:V, t))) for (s, t) in returns]
         foreach(r -> (union!(pkgs, N.packages[r[1]]); union!(pkgs, N.packages[r[2]])), returns)
-        blob = L.ser((; mi = L.intern!(N, L.enc(f.mi)), rettype = L.intern!(N, (:V, f.ci.rettype)),
+        m = L.intern!(N, L.enc(f.mi))
+        blob = L.ser((; mi = m, rettype = L.intern!(N, (:V, f.ci.rettype)),
                         exctype = L.intern!(N, (:V, f.ci.exctype)), effects = f.ci.ipo_purity_bits, edges, returns))
-        (; label = string(f.mi.specTypes), f.kind, f.invoke, spec = f.specfunc, deps = ix,
+        (; label = string(f.mi.specTypes), mi = m, f.kind, f.invoke, spec = f.specfunc, deps = ix,
            calls = Int[], slots = fn_slots[i], packages = collect(pkgs), blob)
     end
     fns = [(; f..., calls = sort!(collect(fn_calls[i]))) for (i, f) in enumerate(fns)]

@@ -239,7 +239,7 @@ end
             boxed(n::Int) = Box(n)
             throwing(n::Int) = n < 0 ? throw(ArgumentError("negative: \$n")) : n
             unpack(x) = x.v + 1
-            __init__() = CodeLibraryLoader.bind!(@__MODULE__)
+            __init__() = haskey(ENV, "CL_ONE_AT_A_TIME") || CodeLibraryLoader.bind!(@__MODULE__)
             end
             """))
         mkpath(joinpath(dir, name, "src"))
@@ -287,6 +287,43 @@ end
         @test res["bound_unpack"] == "true"
         @test res["unpack"] == "42"
         @test res["skipped"] == "0"
+
+        # one function at a time (`bind!(lib, mi)`), with the checks saved for the next run
+        cache = joinpath(dir, "one.bindcheck")
+        script = """
+            using CLPkg
+            using CodeLibraryLoader: CodeLibraryLoader as L
+            lib = L.load($(repr(path)); cache = $(repr(cache)), log = nothing)
+            mi(f, tt) = Base.method_instance(f, tt)
+            ms = L.method_instances(lib)
+            twice = mi(CLPkg.twice, (Int,))
+            println("mapped=", twice in ms)
+            println("ci=", L.bind!(lib, twice) isa Core.CodeInstance)
+            println("bound_twice=", L.isbound(twice))
+            println("bound_boxed=", L.isbound(mi(CLPkg.boxed, (Int,))))
+            println("twice=", CLPkg.twice(Base.inferencebarrier(10)))
+            println("again=", L.bind!(lib, twice) === nothing)
+            println("none=", L.bind!(lib, mi(+, (Int, Int))) === nothing)
+            L.save_checks(lib)
+            println("saved=", count(startswith("ok"), readlines($(repr(cache)))))
+            using CLDep
+            println("mapped_later=", mi(CLPkg.unpack, (CLDep.T,)) in L.method_instances(lib))
+            println("unpack=", L.bind!(lib, mi(CLPkg.unpack, (CLDep.T,))) isa Core.CodeInstance &&
+                               CLPkg.unpack(Base.inferencebarrier(CLDep.T(41))) == 42)
+            """
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                     "JULIA_LOAD_PATH" => join([dir, loader, "@stdlib"], sep), "CL_ONE_AT_A_TIME" => "1")
+        res = Dict(split(l, '='; limit = 2) for l in eachline(cmd) if occursin('=', l))
+        @test res["mapped"] == "true"
+        @test res["ci"] == "true"
+        @test res["bound_twice"] == "true"
+        @test res["bound_boxed"] == "false"        # only the one asked for
+        @test res["twice"] == "110"
+        @test res["again"] == "true"               # bound already
+        @test res["none"] == "true"                # not in the library
+        @test parse(Int, res["saved"]) >= 1
+        @test res["mapped_later"] == "true"        # once CLDep is loaded
+        @test res["unpack"] == "true"
     finally
         filter!(p -> p != dir && p != loader, LOAD_PATH)
     end

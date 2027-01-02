@@ -20,7 +20,7 @@ module CodeLibraryLoader
 using Libdl
 using Serialization
 
-export bind!, bind_on_load!, isbound
+export bind!, bind_on_load!, isbound, method_instances, save_checks
 
 include("image.jl")
 include("names.jl")

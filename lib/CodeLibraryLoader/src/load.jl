@@ -53,6 +53,10 @@ mutable struct LoadedLibrary
     times::Dict{Symbol,Float64}     # ms
     groups::Vector{Any}             # per group of the table of names: its names, once read
     names::Vector{Any}              # per name: its object, once resolved (`NONAME`: not yet)
+    by_mi::IdDict{Core.MethodInstance,Int} # method instance => its function, as resolved so far
+    unmapped::Vector{Int}           # functions whose method instance didn't resolve yet
+    mapped_at::Int                  # `length(Base.loaded_modules)` when they were last tried
+    unsaved::Bool                   # checks made since the cache was written
 end
 
 const NONAME = Ref(:noname) # (a name not resolved yet)
@@ -137,7 +141,8 @@ function load(library::AbstractString; index::AbstractString = splitext(library)
                             Union{Nothing,String}[nothing for _ in idx.deps],
                             IdDict{Core.MethodInstance,Ptr{Cvoid}}(), Any[], cache, log,
                             ReentrantLock(), false, Dict{Symbol,Float64}(),
-                            Any[nothing for _ in idx.names], Any[NONAME for _ in idx.name_at])
+                            Any[nothing for _ in idx.names], Any[NONAME for _ in idx.name_at],
+                            IdDict{Core.MethodInstance,Int}(), collect(1:n), -1, false)
         t1 = time_ns()
         for i in 1:n; set_flag!(lib, i, 0x01); end
         lib.times[:flags] = ms_since(t1)
@@ -170,6 +175,7 @@ function read_cache!(lib::LoadedLibrary)
 end
 
 function write_cache_and_log(lib::LoadedLibrary)
+    lib.unsaved = false
     idx = lib.index
     if lib.cache !== nothing
         open(lib.cache, "w") do io
@@ -272,50 +278,55 @@ invokable(mi::Core.MethodInstance) =
     !(mi.def isa Method && isdefined(mi.def, :generator)) || Base.may_invoke_generator(mi)
 
 # fill the slots whose packages are loaded
-function fill_slots!(lib::LoadedLibrary)
-    for (k, (name, b, pkgs)) in enumerate(lib.index.slots)
-        lib.slots[k] == UNFILLED || continue
-        e = deser_or(b)
-        if e isa Tuple && e[1] === :C
-            unsafe_store!(Ptr{UInt}(libsym(lib, name)), slot_word(e[2], e[3]))
-            lib.slots[k] = FILLED
-            continue
-        end
-        ready(pkgs) || continue
-        o = try
-            e === nothing && error("doesn't deserialize")
-            Some(dec(e))
-        catch err
-            needs_main(pkgs) && continue # may be defined later
-            lib.slots[k] = UNRESOLVED
-            lib.slot_why[k] = first(sprint(showerror, err), 200)
-            continue
-        end
-        if something(o) isa ImageCode
-            # a word, not an object: the entry point of this process's own code
-            x = something(o)::ImageCode
-            ci = native_code_instance(x.mi, x.rettype)
-            if ci === nothing
-                lib.slots[k] = UNRESOLVED
-                lib.slot_why[k] = first(string("no compiled code here for ", x.mi.specTypes, " returning ", x.rettype), 200)
-                continue
-            end
-            push!(lib.roots, ci)
-            unsafe_store!(Ptr{Ptr{Cvoid}}(libsym(lib, name)), ci.specptr)
-            lib.slots[k] = FILLED
-            continue
-        end
-        if something(o) isa Core.MethodInstance && !invokable(something(o)::Core.MethodInstance)
-            lib.slots[k] = UNRESOLVED
-            lib.slot_why[k] = first(string("invokes a generated function at types it can't be generated for: ",
-                                           (something(o)::Core.MethodInstance).specTypes), 200)
-            continue
-        end
-        box = Any[something(o)]
-        push!(lib.roots, box)
-        unsafe_store!(Ptr{Ptr{Cvoid}}(libsym(lib, name)), unsafe_load(Ptr{Ptr{Cvoid}}(pointer(box))))
+fill_slots!(lib::LoadedLibrary) = foreach(k -> fill_slot!(lib, k), eachindex(lib.index.slots))
+
+# fill slot `k`, if its packages are loaded. (What a slot's name resolves to is never wrapped in
+# a value of its own type, as `Some(o)` would: that is a new method instance for each type of
+# object the slots point at, thousands of them, each compiled, or interpreted, once.)
+function fill_slot!(lib::LoadedLibrary, k::Int)
+    lib.slots[k] == UNFILLED || return
+    name, b, pkgs = lib.index.slots[k]
+    e = deser_or(b)
+    if e isa Tuple && e[1] === :C
+        unsafe_store!(Ptr{UInt}(libsym(lib, name)), slot_word(e[2], e[3]))
         lib.slots[k] = FILLED
+        return
     end
+    ready(pkgs) || return
+    box = Any[nothing]
+    why = try
+        e === nothing && error("doesn't deserialize")
+        box[1] = dec(e)
+        nothing
+    catch err
+        needs_main(pkgs) && return # may be defined later
+        first(sprint(showerror, err), 200)
+    end
+    if why === nothing
+        o = box[1]
+        if o isa ImageCode
+            # a word, not an object: the entry point of this process's own code
+            ci = native_code_instance(o.mi, o.rettype)
+            if ci === nothing
+                why = first(string("no compiled code here for ", o.mi.specTypes, " returning ", o.rettype), 200)
+            else
+                push!(lib.roots, ci)
+                unsafe_store!(Ptr{Ptr{Cvoid}}(libsym(lib, name)), ci.specptr)
+            end
+        elseif o isa Core.MethodInstance && !invokable(o)
+            why = first(string("invokes a generated function at types it can't be generated for: ", o.specTypes), 200)
+        else
+            push!(lib.roots, box)
+            unsafe_store!(Ptr{Ptr{Cvoid}}(libsym(lib, name)), unsafe_load(Ptr{Ptr{Cvoid}}(pointer(box))))
+        end
+    end
+    if why === nothing
+        lib.slots[k] = FILLED
+    else
+        lib.slots[k] = UNRESOLVED
+        lib.slot_why[k] = why
+    end
+    return
 end
 
 # whether function `i` fits this process: :ok, :pending or the reason it doesn't
@@ -376,6 +387,12 @@ else
 end
 
 const SYSIMAGE = Base.OncePerProcess{String}(() -> normpath(unsafe_string(Base.JLOptions().image_file)))
+# libjulia-codegen: an entry point there is no method's code of its own (an interpreter's, or a
+# stub that runs the method in tier 0 until it has code), so it counts as none
+const CODEGEN = Base.OncePerProcess{Union{Nothing,String}}() do
+    h = Libdl.dlopen("libjulia-codegen", Libdl.RTLD_NOLOAD; throw_error = false)
+    h === nothing ? nothing : normpath(Libdl.dlpath(h))
+end
 same_file(a, b) = try samefile(a, b) catch; normpath(a) == normpath(b) end
 
 """
@@ -394,8 +411,8 @@ function code_origin(mi::Core.MethodInstance)
             p = Ptr{UInt8}(pointer_from_objref(c))
             code = unsafe_load(Ptr{Ptr{Cvoid}}(p + OFF_SPECPTR))
             code == C_NULL && (code = unsafe_load(Ptr{Ptr{Cvoid}}(p + OFF_INVOKE)))
-            if code != C_NULL
-                m = module_of(code)
+            m = code == C_NULL ? nothing : module_of(code)
+            if code != C_NULL && !(m !== nothing && CODEGEN() !== nothing && same_file(m, CODEGEN()::String))
                 o = m === nothing ? :jit : same_file(m, SYSIMAGE()) ? :image : m
                 o isa String && return o
                 origin = origin === :jit ? :jit : o
@@ -468,7 +485,7 @@ function bind!(lib::LoadedLibrary)
         t2 = time_ns()
         bind_functions!(lib, sort!(collect(candidates)))
         t3 = time_ns()
-        changed && write_cache_and_log(lib)
+        (changed || lib.unsaved) && write_cache_and_log(lib)
         lib.times[:slots] = get(lib.times, :slots, 0.0) + (t1 - t0) / 1e6
         lib.times[:check] = get(lib.times, :check, 0.0) + (t2 - t1) / 1e6
         lib.times[:bind] = get(lib.times, :bind, 0.0) + (t3 - t2) / 1e6
@@ -486,40 +503,128 @@ function bind_functions!(lib::LoadedLibrary, fns::Vector{Int})
     world = Base.get_world_counter()
     typeinf_world = unsafe_load(cglobal(:jl_typeinf_world, UInt))
     for i in fns
-        f = lib.index.fns[i]
-        f.kind === :none && (skip!(lib, i, "no entry point"); continue)
-        d = fn_data(f)
-        mi, edges, rettype, exctype = try
-            name(lib, d.mi)::Core.MethodInstance, Core.svec(Any[name(lib, e) for e in d.edges]...),
-            name(lib, d.rettype), name(lib, d.exctype)
-        catch err
-            skip!(lib, i, "names that don't resolve here: " * first(sprint(showerror, err), 200))
-            continue
-        end
-        # code from another shared library (another code library, or a package image) is kept;
-        # the system image's and the JIT's are replaced, as the library has the code its
-        # callees need too, where the image's may call out to code that isn't compiled yet
-        if isbound(mi) || code_origin(mi) isa String
-            lib.functions[i] = PRESENT
-            set_flag!(lib, i, 0x00)
-            continue
-        end
-        spec = libsym(lib, f.spec)
-        invoke, flags = f.kind === :specsig ? (libsym(lib, f.invoke), 0b011) : (fptr_args, 0b010)
-        ci = Core.CodeInstance(mi, nothing, rettype, exctype, nothing, nothing, Int32(0),
-                               world, typemax(UInt), d.effects, nothing, nothing, edges)
-        p = Ptr{UInt8}(pointer_from_objref(ci))
-        unsafe_store!(Ptr{Ptr{Cvoid}}(p + OFF_SPECPTR), spec)
-        unsafe_store!(p + OFF_FLAGS, UInt8(flags))
-        unsafe_store!(Ptr{Ptr{Cvoid}}(p + OFF_INVOKE), invoke)
-        ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)
-        Base.invoke_in_world(typeinf_world, C.store_backedges, ci, edges)
-        lib.functions[i] = BOUND
-        set_flag!(lib, i, 0x00)
-        lib.bound[mi] = invoke
-        @lock REGISTRY BOUND_BY[mi] = lib
+        bind_function!(lib, i, fptr_args, world, typeinf_world)
     end
 end
+
+# bind function `i` (checked, its slots filled): its `CodeInstance`, or `nothing` if it was
+# skipped or has code from another shared library already
+function bind_function!(lib::LoadedLibrary, i::Int, fptr_args::Ptr{Cvoid}, world::UInt, typeinf_world::UInt)
+    f = lib.index.fns[i]
+    f.kind === :none && (skip!(lib, i, "no entry point"); return nothing)
+    d = fn_data(f)
+    mi, edges, rettype, exctype = try
+        name(lib, d.mi)::Core.MethodInstance, Core.svec(Any[name(lib, e) for e in d.edges]...),
+        name(lib, d.rettype), name(lib, d.exctype)
+    catch err
+        skip!(lib, i, "names that don't resolve here: " * first(sprint(showerror, err), 200))
+        return nothing
+    end
+    # code from another shared library (another code library, or a package image) is kept;
+    # the system image's and the JIT's are replaced, as the library has the code its
+    # callees need too, where the image's may call out to code that isn't compiled yet
+    if isbound(mi) || code_origin(mi) isa String
+        lib.functions[i] = PRESENT
+        set_flag!(lib, i, 0x00)
+        return nothing
+    end
+    spec = libsym(lib, f.spec)
+    invoke, flags = f.kind === :specsig ? (libsym(lib, f.invoke), 0b011) : (fptr_args, 0b010)
+    ci = Core.CodeInstance(mi, nothing, rettype, exctype, nothing, nothing, Int32(0),
+                           world, typemax(UInt), d.effects, nothing, nothing, edges)
+    p = Ptr{UInt8}(pointer_from_objref(ci))
+    unsafe_store!(Ptr{Ptr{Cvoid}}(p + OFF_SPECPTR), spec)
+    unsafe_store!(p + OFF_FLAGS, UInt8(flags))
+    unsafe_store!(Ptr{Ptr{Cvoid}}(p + OFF_INVOKE), invoke)
+    ccall(:jl_mi_cache_insert, Cvoid, (Any, Any), mi, ci)
+    Base.invoke_in_world(typeinf_world, C.store_backedges, ci, edges)
+    lib.functions[i] = BOUND
+    set_flag!(lib, i, 0x00)
+    lib.bound[mi] = invoke
+    @lock REGISTRY BOUND_BY[mi] = lib
+    return ci
+end
+
+# --- binding one function at a time -------------------------------------------------------------
+
+"""
+    method_instances(lib::LoadedLibrary) -> Vector{Core.MethodInstance}
+
+The method instances the library has a function for, of those whose names resolve now (the
+packages they need are loaded). Each call adds the ones that resolve since the last, once more
+packages have been loaded. With [`bind!(lib, mi)`](@ref), for a program that binds each function
+when it is first needed (a JIT or an interpreter that asks for code) rather than all at once.
+"""
+function method_instances(lib::LoadedLibrary)
+    @lock lib.lock begin
+        if !isempty(lib.unmapped) && lib.mapped_at != length(Base.loaded_modules)
+            lib.mapped_at = length(Base.loaded_modules)
+            left = Int[]
+            for i in lib.unmapped
+                f = lib.index.fns[i]
+                if f.mi == 0 || !ready(f.packages)
+                    f.mi == 0 || push!(left, i)
+                    continue
+                end
+                mi = try
+                    name(lib, f.mi)
+                catch err
+                    err isa NamePending || needs_main(f.packages) ? (push!(left, i); continue) : continue
+                end
+                mi isa Core.MethodInstance && (lib.by_mi[mi] = i)
+            end
+            lib.unmapped = left
+        end
+        return collect(Core.MethodInstance, keys(lib.by_mi))
+    end
+end
+
+"""
+    bind!(lib::LoadedLibrary, mi::Core.MethodInstance) -> Union{Core.CodeInstance,Nothing}
+
+Bind the library's function for `mi` alone, as [`bind!(lib)`](@ref) binds each: fill the slots its
+code uses, check it (or take the check from the cache of an earlier run), and give it a
+`CodeInstance` that runs the library's code. Returns that `CodeInstance`, or `nothing` if the
+library has no function for `mi` (see [`method_instances`](@ref)), it is skipped or pending, or
+`mi` has code from another shared library already. The functions it calls are bound when they are
+asked for: till then its code calls them through Julia. New results of the check are written to
+the cache by [`save_checks`](@ref), which is registered to run at exit.
+"""
+function bind!(lib::LoadedLibrary, mi::Core.MethodInstance)
+    @lock lib.lock begin
+        i = get(lib.by_mi, mi, 0)
+        if i == 0
+            isempty(lib.unmapped) && return nothing
+            method_instances(lib)
+            i = get(lib.by_mi, mi, 0)
+            i == 0 && return nothing
+        end
+        lib.functions[i] == PENDING || return nothing
+        f = lib.index.fns[i]
+        foreach(k -> fill_slot!(lib, k), f.slots)
+        if !lib.checked[i]
+            r = check_function(lib, i)
+            r === :pending && return nothing
+            r === :ok ? (lib.checked[i] = true) : skip!(lib, i, r)
+            if !lib.unsaved
+                lib.unsaved = true
+                atexit(() -> save_checks(lib))
+            end
+            r === :ok || return nothing
+        end
+        all(k -> lib.slots[k] == FILLED, f.slots) || return nothing
+        fptr_args = unsafe_load(cglobal(:jl_fptr_args_addr, Ptr{Cvoid}))
+        return bind_function!(lib, i, fptr_args, Base.get_world_counter(), unsafe_load(cglobal(:jl_typeinf_world, UInt)))
+    end
+end
+
+"""
+    save_checks(lib::LoadedLibrary)
+
+Write the results of the checks made since the cache was last written (see [`load`](@ref)), so
+that the next run of the program takes them from there.
+"""
+save_checks(lib::LoadedLibrary) = @lock lib.lock (lib.unsaved && write_cache_and_log(lib); nothing)
 
 bind!(library::AbstractString; kwargs...) = bind!(load(library; kwargs...))
 

@@ -14,7 +14,9 @@
 #            (`ImageCode`: code the library calls instead of carrying)
 #   deps     per dependency, once per library: (kind, key, fingerprint, ref) -- methods, globals
 #            and the callees whose code functions relied on, a graph (`DepGraph`)
-#   fns      per function: (; label, kind, invoke, spec, deps, calls, slots, packages, blob)
+#   fns      per function: (; label, mi, kind, invoke, spec, deps, calls, slots, packages, blob)
+#            mi the number of its method instance's name (as in blob), so that the functions of
+#            a method instance are found without reading each one's blob (`method_instances`);
 #            kind :specsig, :japi1 or :none; invoke and spec the exported names of its
 #            entry points; deps, calls (library functions it calls) and slots as indices;
 #            packages it needs; blob the serialized (; mi, rettype, exctype, effects, edges,
@@ -24,7 +26,7 @@
 #   name_at  per name: its group and place there
 
 "The format of the index that this version of the loader reads and the build writes."
-const INDEX_FORMAT = 13
+const INDEX_FORMAT = 14
 const INDEX_MAGIC = 0x4c43_4c4a # "JLCL"
 
 """
@@ -48,7 +50,7 @@ function write_index(path::AbstractString, index)
     end
     write_uv(w, length(idx.fns))
     for f in idx.fns
-        write_str(w, f.label); write_sym(w, f.kind); write_str(w, f.invoke); write_str(w, f.spec)
+        write_str(w, f.label); write_uv(w, f.mi); write_sym(w, f.kind); write_str(w, f.invoke); write_str(w, f.spec)
         write_ints(w, f.deps); write_ints(w, f.calls); write_ints(w, f.slots)
         write_pkgs(w, pairs, f.packages); write_blob(w, f.blob)
     end
@@ -73,7 +75,7 @@ function write_pkgs(w::Writer, pairs::Dict{Tuple{String,String},Int}, v::Vector{
 end
 
 # the index's type, for this format: the loader's code is then inferred, and precompiled, in full
-const FnEntry = @NamedTuple{label::String, kind::Symbol, invoke::String, spec::String, deps::Vector{Int},
+const FnEntry = @NamedTuple{label::String, mi::Int32, kind::Symbol, invoke::String, spec::String, deps::Vector{Int},
                             calls::Vector{Int}, slots::Vector{Int}, packages::Vector{Tuple{String,String}},
                             blob::Vector{UInt8}}
 const Index = @NamedTuple{format::Int, julia::String, triple::String,
@@ -115,7 +117,7 @@ function read_index(path::AbstractString)
     end
     fns = Vector{FnEntry}(undef, read_uv(r))
     for i in eachindex(fns)
-        fns[i] = (; label = read_str(r), kind = read_sym(r), invoke = read_str(r), spec = read_str(r),
+        fns[i] = (; label = read_str(r), mi = Int32(read_uv(r)), kind = read_sym(r), invoke = read_str(r), spec = read_str(r),
                   deps = read_ints(r), calls = read_ints(r), slots = read_ints(r),
                   packages = read_pkgs(r, pairs), blob = read_blob(r))
     end

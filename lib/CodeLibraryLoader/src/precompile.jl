@@ -12,6 +12,11 @@ let L = LoadedLibrary, S = Vector{Tuple{String,String}}
     precompile(dep_result, (L, Int))
     precompile(dep_now, (Symbol, String, Vector{UInt8}))
     precompile(bind_functions!, (L, Vector{Int}))
+    precompile(bind_function!, (L, Int, Ptr{Cvoid}, UInt, UInt))
+    precompile(bind!, (L, Core.MethodInstance))
+    precompile(method_instances, (L,))
+    precompile(save_checks, (L,))
+    precompile(fill_slot!, (L, Int))
     precompile(bind!, (L,))
     precompile(bind!, (Module,))
     precompile(bind_on_load!, (L,))
@@ -44,7 +49,7 @@ let path = tempname()
         idx = (; format = INDEX_FORMAT, julia = string(VERSION), triple = "",
                slots = [("s", name(Base), Tuple{String,String}[]), ("t", name(Vector{Int}), Tuple{String,String}[])],
                deps = [(:M, "k", "f", UInt8[])],
-               fns = [(; label = "", kind = :none, invoke = "", spec = "", deps = Int[], calls = Int[],
+               fns = [(; label = "", mi = Int32(0), kind = :none, invoke = "", spec = "", deps = Int[], calls = Int[],
                        slots = Int[], packages = Tuple{String,String}[], blob = UInt8[])],
                names = [(Tuple{String,String}[], ser(Any[enc(Base)]))], name_at = [(Int32(1), Int32(1))])
         write_index(path, convert(Index, idx))
